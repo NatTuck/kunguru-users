@@ -31,10 +31,10 @@ See notes/servers.md for the test instances.
 
 The scope of this project includes both developing and deploying the web app in
 this repo and managing the test instances (see notes/servers.md), especially
-including the Bifrost instances. The (secret free) Bifrost configs should
-be tracked in this repo (at ./bifrost/{instance}).
+including the Olla instances. The (secret free) olla configs should be tracked
+be tracked in this repo (under ./olla/).
 
-Directly doing Bifrost config changes by editing config files or using the
+Directly doing Olla config changes by editing config files or using the
 API on the live test instances is in scope and expected.
 
 Double check that we really have no secrets committed before pushing this
