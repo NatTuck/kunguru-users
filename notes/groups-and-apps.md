@@ -199,7 +199,7 @@ Hermes (optional, per account):
   `HERMES_WEBUI_TRUSTED_AUTH_HEADER=Remote-User`,
   `HERMES_WEBUI_TRUSTED_GROUPS_HEADER=Remote-Groups`,
   `HERMES_WEBUI_GROUP_PROFILE_MAP={"<name>":"default"}` (pin root).
-- Per-group Bifrost VK + model.
+- Per-group gateway key + model.
 
 User-server nginx (static sites):
 
@@ -285,7 +285,7 @@ Gateway:
   when the roster/allowlist changed) on membership change;
 - WebUI pinned to the root profile via
   `HERMES_WEBUI_GROUP_PROFILE_MAP={"<group>":"default"}`;
-- per-group Bifrost virtual key; the group's default model follows the account;
+- per-group gateway key; the group's default model follows the account;
 - message-as-agent: the owner/admin sends from `<group>-agent` to a chosen
   member (`POST /api/groups/:id/message`).
 
@@ -366,7 +366,7 @@ must respect) is documented in `notes/topology.md`.
 ## 15. kunguru.net inventory & migration
 
 **Special cases** (excluded): `users.<base>` (auth app), `chat.<base>` +
-`groups.chat.`/`share.chat.` (Snikket), `llm.<base>` (Bifrost), `kunguru.net` /
+`groups.chat.`/`share.chat.` (Snikket), `llm.<base>` (Olla), `kunguru.net` /
 `www` (apex), `*-agent.<base>` (WebUIs), `drongo.ferrus.net`, `default`.
 
 **Personal apps**: 7 users; only `ndinda` (private 10 KB “ndinda operations”,
@@ -443,7 +443,7 @@ broaden the cookie + enable optional auth); see `notes/auth-protocol.md`.
   self-service `/api/groups` + capacity cap (5 owned), Groups page, disable/
   enable, admin ownership transfer API.
 - done (3b): Hermes for groups (agent account, root profile, `SOUL.md` roster +
-  allowlist convergence, WebUI profile map, per-group Bifrost key),
+  allowlist convergence, WebUI profile map, per-group gateway key),
   message-as-agent with a member picker, admin groups view.
 - done (3b follow-up): WebUI per-turn identity (fork patch + on-change hook
   plugin; see `notes/webui-identity.md`).
@@ -529,7 +529,7 @@ broaden the cookie + enable optional auth); see `notes/auth-protocol.md`.
   group members can operate app slots but only the owner manages sites.
 - Groups (3b): "Enable agent" creates `<group>-agent`, installs Hermes in the
   group home, writes SOUL.md, converges the allowlist, pins the WebUI profile,
-  issues the Bifrost key; membership changes regenerate SOUL.md/allowlist and
+  issues the gateway key; membership changes regenerate SOUL.md/allowlist and
   restart only when they changed; message-as-agent reaches the picked member;
   the admin groups view lists/transfers/disables.
 - WebUI per-turn identity: two members in a group, each asks "who am I?" in the

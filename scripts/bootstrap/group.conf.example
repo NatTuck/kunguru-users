@@ -48,22 +48,28 @@ SNIKKET_ADMIN_EMAIL=""
 SNIKKET_TWEAK_HTTP_PORT="5080"
 SNIKKET_TWEAK_HTTPS_PORT="5443"
 
-# --- Bifrost LLM gateway (runs on the hub, served by nginx as BIFROST_DOMAIN) ---
-# BIFROST_DOMAIN must resolve (plus its certbot cert) before the HTTPS vhost
-# converges; until then nginx serves plain HTTP on that name. Dashboard auth and
-# per-user virtual keys are configured by the operator after bootstrap (the
-# one-time admin credentials are printed by the bifrost step).
-BIFROST_HOST="otter.ferrus.net"
-BIFROST_DOMAIN="llm.ironbeard.com"
-BIFROST_PORT="8181"
-# CORS origins allowed by the gateway (whitespace-separated). This is file-owned
-# (client section): changing it here + re-running the bifrost step is the ONLY
-# durable way to set it -- UI edits to client-section fields are lost on restart.
-BIFROST_CORS_ORIGINS="https://*.ironbeard.com"
-# BIFROST_IMAGE="maximhq/bifrost:v2.0.0"
+# --- Olla LLM gateway (runs on the hub, served by nginx as OLLA_DOMAIN) ---
+# OLLA_DOMAIN must resolve (plus its certbot cert) before the HTTPS vhost
+# converges; until then nginx serves plain HTTP on that name. Dashboard login
+# and the app's own key are generated once by the olla step and printed to the
+# operator console; tenant keys are minted by the app afterwards.
+OLLA_HOST="otter.ferrus.net"
+OLLA_DOMAIN="llm.ironbeard.com"
+OLLA_PORT="40114"
+# Release tag of the gateway build to install (github.com/NatTuck/olla).
+OLLA_VERSION="v0.1.0-kunguru.4"
+# Secret-free tracked config, rendered on the gateway. Copy
+# olla/kunguru.net/config.yaml.tmpl to olla/<your-instance>/ and edit it.
+OLLA_CONFIG_TEMPLATE="olla/kunguru.net/config.yaml.tmpl"
+# Upstream the gateway proxies to (the local-model pool behind it).
+OLLA_UPSTREAM_NAME="raven"
+OLLA_UPSTREAM_URL="https://raven.ferrus.net"
+# Bearer token for the gateway -> upstream hop. SECRET: set it in the untracked
+# group.conf, never in this example.
+OLLA_UPSTREAM_TOKEN=""
 
 # --- Host roles ---
-# role `hub`     : WireGuard hub + nginx + Snikket + Bifrost public machine.
+# role `hub`     : WireGuard hub + nginx + Snikket + Olla public machine.
 # role `lanpeer` : reachable from the hub over the existing peer LAN; no local wg.
 # role `peer`    : has its own wg interface dialing the hub (the wireguard-peers
 #                  step generates its key, writes its config, and adds it to the

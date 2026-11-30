@@ -451,12 +451,18 @@ function ModelsRefreshAlert({
         <Alert.Description>
           <div className="space-y-1 text-sm">
             <div>
-              Providers: {providerSummary || "none configured"}
-              {failedProviders.length > 0 && (
-                <span className="text-red-600">
-                  {" "}
-                  — {failedProviders.map((p) => p.error ?? p.provider).join("; ")}
-                </span>
+              {result.providers.length > 0 ? (
+                <>
+                  Providers: {providerSummary}
+                  {failedProviders.length > 0 && (
+                    <span className="text-red-600">
+                      {" "}
+                      — {failedProviders.map((p) => p.error ?? p.provider).join("; ")}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <>Upstream models: discovered by the gateway automatically</>
               )}
             </div>
             <div>Models in catalog: {result.models.length}</div>

@@ -9,10 +9,13 @@
   "sshUser": "kunguru",
   "xmppDomain": "chat.example.net",
   "llm": {
-    "apiUrl": "http://127.0.0.1:8181",
+    "apiUrl": "http://127.0.0.1:40114",
     "baseUrl": "https://llm.example.net/v1",
     "providers": ["local"],
-    "model": "default-model"
+    "model": "default-model",
+    "reasoningEffort": "low",
+    "keysFile": "/etc/olla/keys.yaml",
+    "keyPolicy": { "maxConcurrent": 16, "requestsPerMinute": 600, "tokensPerDay": 0 }
   },
   "hosts": [
     { "name": "solo", "role": "admin", "sshTarget": "localhost" }

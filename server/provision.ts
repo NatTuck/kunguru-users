@@ -25,7 +25,6 @@ import {
   setAccountAgentTokenHash,
   setAccountModel,
   setAccountStatus,
-  setAccountVkId,
   type Account,
   type Host,
   type JobStatus,
@@ -44,13 +43,15 @@ import {
   SSH_USER,
 } from "./inventory";
 import {
-  createVirtualKey,
-  deleteVirtualKey,
+  commitLlmKey,
+  discardLlmKey,
   HERMES_LLM_BASE_URL,
   HERMES_MODEL,
-  setVirtualKeyActive,
+  HERMES_REASONING_EFFORT,
+  issueLlmKey,
+  retireLlmKey,
   XMPP_DOMAIN,
-} from "./bifrost";
+} from "./llm";
 import { getIdentitySigner } from "./identity";
 import { runRemote } from "./transport/run";
 import { reconcileSites } from "./nginx";
@@ -201,7 +202,7 @@ interface RunJobOpts {
   // creates the row itself.
   jobId?: number;
   // Hermes agent configuration (user-host step). LLM apiKey is the freshly
-  // issued per-user Bifrost key; agent = the agent's own XMPP account, which
+  // issued per-user gateway key; agent = the agent's own XMPP account, which
   // the tenant (allowed user) messages.
   llm?: { apiKey: string };
   agent?: { username: string; password: string };
@@ -299,6 +300,9 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
       if (s.def.name === "hermes") {
         env.HERMES_LLM_BASE_URL = HERMES_LLM_BASE_URL;
         env.HERMES_MODEL = opts.model ?? HERMES_MODEL;
+        // Converged on every provision/repair, so a tenant cannot keep a value
+        // the default model's backend rejects.
+        env.HERMES_REASONING_EFFORT = HERMES_REASONING_EFFORT;
         if (opts.update) env.HERMES_UPDATE = "1";
         if (opts.llm?.apiKey) env.HERMES_LLM_API_KEY = opts.llm.apiKey;
         if (opts.agent) {
@@ -420,11 +424,6 @@ function stepsFor(
   }));
 }
 
-/** Issues a per-user Bifrost virtual key and returns its id + one-time secret. */
-async function issueVirtualKey(username: string) {
-  return createVirtualKey({ name: username });
-}
-
 // Users with a standard-account run in flight (same process). Guards against a
 // double-submit starting a second run that would race the first over ssh.
 const inFlight = new Set<number>();
@@ -457,7 +456,6 @@ export function startStandardAccountProvision(opts: {
 
   let account = getAccountByUserHost(db, opts.user.id, target.id);
   if (!account) account = createAccount(db, opts.user.id, target.id);
-  const previousVkId = account.bifrost_vk_id;
 
   const jobId = createJob(db, {
     hostId: target.id,
@@ -473,7 +471,6 @@ export function startStandardAccountProvision(opts: {
     createdBy: opts.createdBy,
     target,
     accountId: account.id,
-    previousVkId,
     model: account.hermes_model ?? undefined,
     jobId,
     steps: stepsFor(db, STANDARD_ACCOUNT_PROFILE, target),
@@ -486,7 +483,7 @@ export function startStandardAccountProvision(opts: {
  * Non-destructive repair of one account. Runs the current app-slots step, mints
  * the app-ops token only when the account has none, and (for accounts with a
  * configured agent) converges the Hermes config/skill/identity and the WebUI
- * pin without updating Hermes, rotating the Bifrost key or XMPP password, or
+ * pin without updating Hermes, rotating the gateway key or XMPP password, or
  * starting/restarting running units.
  */
 async function repairAccount(opts: {
@@ -502,7 +499,7 @@ async function repairAccount(opts: {
   for (const def of PROFILES[REPAIR_PROFILE]) {
     if (def.name === "app-slots") {
       defs.push(def);
-    } else if (opts.account.bifrost_vk_id) {
+    } else if (opts.account.llm_key_hash) {
       // hermes/webui only for accounts that already have an agent; a group
       // without an agent must not get one installed by a repair.
       defs.push(def);
@@ -725,16 +722,20 @@ async function runStandardAccountProvision(opts: {
   createdBy: number | null;
   target: Host;
   accountId: number;
-  previousVkId: string | null;
   model?: string;
   jobId: number;
   steps: StepRuntime[];
 }): Promise<void> {
   const db = getDb();
-  let vk: { id: string; value: string } | null = null;
+  let key: { id: string; value: string; hash: string } | null = null;
   const { agentToken, agentApiUrl } = mintAgentToken(db, opts.accountId);
   try {
-    vk = await issueVirtualKey(opts.user.username);
+    // Stage `<username>-next` first: the old key stays valid until the run
+    // succeeds, so a failed provision never breaks a working agent.
+    key = await issueLlmKey({
+      accountId: opts.accountId,
+      username: opts.user.username,
+    });
     const result = await runJob({
       user: opts.user,
       password: opts.password,
@@ -745,7 +746,7 @@ async function runStandardAccountProvision(opts: {
       jobId: opts.jobId,
       steps: opts.steps,
       model: opts.model,
-      llm: { apiKey: vk.value },
+      llm: { apiKey: key.value },
       agentToken,
       agentApiUrl,
       agent: {
@@ -755,21 +756,21 @@ async function runStandardAccountProvision(opts: {
     });
 
     if (result.status === "succeeded") {
-      setAccountVkId(db, opts.accountId, vk.id);
-      if (opts.previousVkId) {
-        await setVirtualKeyActive(opts.previousVkId, false).catch(() => undefined);
-      }
+      // Promote the staged key to the stable entry and record its hash.
+      await commitLlmKey({
+        accountId: opts.accountId,
+        username: opts.user.username,
+        hash: key.hash,
+      });
       setAccountStatus(db, opts.accountId, "active", result.jobId);
       // Reconcile the stored model + fleet view from the run's markers.
       reconcileFromJobOutput(db, opts.accountId, result.jobId);
     } else {
-      // The fresh key was never used by a successful run; remove it so failed
-      // provisions do not leave deactivated orphans behind.
-      await deleteVirtualKey(vk.id).catch(() => undefined);
+      await discardLlmKey(opts.accountId);
       setAccountStatus(db, opts.accountId, "failed", result.jobId);
     }
   } catch (err) {
-    if (vk) await deleteVirtualKey(vk.id).catch(() => undefined);
+    await discardLlmKey(opts.accountId);
     const job = getJob(db, opts.jobId);
     if (job?.status === "running") finishJob(db, opts.jobId, "failed");
     setAccountStatus(db, opts.accountId, "failed", opts.jobId);
@@ -915,7 +916,7 @@ export async function ensureGroupMembership(
   // If the group agent is provisioned, membership changes also converge its
   // roster (SOUL.md) and XMPP allowlist, and restart the gateway.
   let soul: { ok: boolean; output: string } | null = null;
-  if (account.bifrost_vk_id) {
+  if (account.llm_key_hash) {
     try {
       const soulScript = await readFile(
         join(SCRIPTS_DIR, "hermes/ensure-soul.sh"),
@@ -992,7 +993,7 @@ function groupAgentServices(
   const account = getAccountForUser(db, opts.group.id);
   if (!account) throw new Error("group has no provisioned account");
   if (account.status !== "active") throw new Error("group account is not active");
-  if (!account.bifrost_vk_id) {
+  if (!account.llm_key_hash) {
     throw new Error("group agent is not configured; enable it first");
   }
   const host = getHostById(db, account.host_id);
@@ -1055,9 +1056,12 @@ async function runGroupAgent(
       : undefined;
   const ownerJid = owner ? `${owner.username}@${XMPP_DOMAIN}` : undefined;
 
-  let vk: { id: string; value: string } | null = null;
+  let key: { id: string; value: string; hash: string } | null = null;
   try {
-    vk = await issueVirtualKey(group.username);
+    key = await issueLlmKey({
+      accountId: account.id,
+      username: group.username,
+    });
     const steps: StepRuntime[] = PROFILES[GROUP_HERMES_PROFILE].map((def) => ({
       def,
       host: def.target === "user-host" ? host : snikketHost(db),
@@ -1071,7 +1075,7 @@ async function runGroupAgent(
       steps,
       accountKind: "group",
       model: account.hermes_model ?? undefined,
-      llm: { apiKey: vk.value },
+      llm: { apiKey: key.value },
       agent: {
         username: agentUsername(group.username),
         password: generatePassword(),
@@ -1082,18 +1086,17 @@ async function runGroupAgent(
       webuiGroupMap: JSON.stringify({ [group.username]: "default" }),
     });
     if (result.status === "succeeded") {
-      setAccountVkId(db, account.id, vk.id);
-      if (account.bifrost_vk_id) {
-        await setVirtualKeyActive(account.bifrost_vk_id, false).catch(
-          () => undefined,
-        );
-      }
+      await commitLlmKey({
+        accountId: account.id,
+        username: group.username,
+        hash: key.hash,
+      });
       reconcileFromJobOutput(db, account.id, result.jobId);
     } else {
-      await deleteVirtualKey(vk.id).catch(() => undefined);
+      await discardLlmKey(account.id);
     }
   } catch (err) {
-    if (vk) await deleteVirtualKey(vk.id).catch(() => undefined);
+    await discardLlmKey(account.id);
     const job = getJob(db, jobId);
     if (job?.status === "running") finishJob(db, jobId, "failed");
     console.error(`group-hermes job ${jobId} failed:`, err);
@@ -1206,11 +1209,11 @@ async function restartWebui(
 }
 
 /**
- * Switches a provisioned tenant's default Hermes model (a Bifrost
- * `provider/name` id) and restarts their agent gateway + WebUI so the change
- * takes effect. Runs inline and records an audit job; the account's stored
- * model is updated only on success, so a failed run leaves the previous choice
- * intact (a later Repair also re-applies the stored value).
+ * Switches a provisioned tenant's default Hermes model (a gateway model id or
+ * alias) and restarts their agent gateway + WebUI so the change takes effect.
+ * Runs inline and records an audit job; the account's stored model is updated
+ * only on success, so a failed run leaves the previous choice intact (a later
+ * Repair also re-applies the stored value).
  */
 export async function applyUserModel(opts: {
   user: Pick<User, "id" | "username">;
@@ -1436,9 +1439,10 @@ export function startFleetAgentUpdate(opts: { createdBy: number | null }): {
 }
 
 /**
- * Deactivates the user's Bifrost virtual key (blocks LLM access for their agent)
- * and stops the Hermes gateway on their host. Idempotent: safe to call even if
- * never provisioned.
+ * Revokes the user's gateway key (blocks LLM access for their agent) and stops
+ * the Hermes gateway on their host. Idempotent: safe to call even if never
+ * provisioned. A failed key revocation is reported to the caller (it must not
+ * be silent: the key would stay valid at the gateway).
  */
 export async function deactivateUserAccess(opts: {
   user: Pick<User, "id" | "username">;
@@ -1446,8 +1450,17 @@ export async function deactivateUserAccess(opts: {
 }): Promise<void> {
   const db = getDb();
   const account = getAccountForUser(db, opts.user.id);
-  if (account?.bifrost_vk_id) {
-    await setVirtualKeyActive(account.bifrost_vk_id, false).catch(() => undefined);
+  let revokeError: unknown = null;
+  if (account?.llm_key_hash) {
+    try {
+      await retireLlmKey({ accountId: account.id, username: opts.user.username });
+    } catch (err) {
+      revokeError = err;
+      console.error(
+        `could not revoke the llm key for ${opts.user.username}:`,
+        err,
+      );
+    }
   }
   if (account) {
     // A disabled account must not keep serving its app slots. `disable` also
@@ -1479,5 +1492,10 @@ export async function deactivateUserAccess(opts: {
       steps,
       action: "stop",
     });
+  }
+  if (revokeError) {
+    throw revokeError instanceof Error
+      ? revokeError
+      : new Error(String(revokeError));
   }
 }

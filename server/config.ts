@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 //
 // The file is selected by KUNGURU_INSTANCE (name -> deploy/instances/<name>.json)
 // or KUNGURU_CONFIG (explicit path). Secrets are NOT read here; they stay on the
-// host (e.g. /etc/bifrost/env, or env overrides like BIFROST_ADMIN_PASSWORD).
+// host (the Olla app key in the service env, the keys file itself).
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -23,6 +23,39 @@ export interface InstanceHost {
   role: HostRole;
   sshTarget: string;
 }
+
+// Per-tenant LLM key limits written to the Olla keys file. 0 = unlimited.
+export interface LlmKeyPolicy {
+  maxConcurrent: number;
+  requestsPerMinute: number;
+  tokensPerDay: number;
+}
+
+// Hermes's reasoning-effort levels (hermes_constants.VALID_REASONING_EFFORTS).
+// "none" is not one of them: it disables reasoning and Hermes spells that
+// separately, so it is refused here rather than silently meaning "default".
+export type ReasoningEffort =
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra";
+const REASONING_EFFORTS: readonly ReasoningEffort[] = [
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+];
+// What the fleet converges to unless an instance says otherwise. "low" is the
+// only level every backend behind the default model accepts: DeepSeek V4.1
+// rejects "medium" (400, not failed over) and pegasus's chat template errors on
+// "high".
+export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "low";
 
 export interface InstanceConfig {
   domain: string;
@@ -37,10 +70,23 @@ export interface InstanceConfig {
   sshUser: string;
   xmppDomain: string;
   llm: {
+    // Olla's loopback admin/proxy origin on the gateway host.
     apiUrl: string;
+    // OpenAI-compatible endpoint the Hermes agents are pointed at (`/v1`).
     baseUrl: string;
+    // Endpoint names a per-tenant key may be routed to (`allowed_providers`).
     providers: string[];
+    // Default model id; a provider-independent Olla alias (e.g. `default-model`).
     model: string;
+    // Reasoning effort the agents ask for (agent.reasoning_effort in Hermes).
+    // Every backend the default model can resolve to has to accept it: the
+    // gateway's first endpoint rejects values outside its own set outright, and
+    // a rejected value is a 400 the proxy does not fail over. Pinned here rather
+    // than left at Hermes's "medium" default for that reason.
+    reasoningEffort: ReasoningEffort;
+    // Absolute path of the Olla keys file on the gateway host.
+    keysFile: string;
+    keyPolicy: LlmKeyPolicy;
   };
   hosts: InstanceHost[];
   runtime: {
@@ -79,6 +125,23 @@ function str(raw: Record<string, unknown>, key: string, problems: Problem[]): st
   return v.trim();
 }
 
+// Optional non-negative integer, falling back to the caller's default.
+function nonNegInt(
+  raw: Record<string, unknown>,
+  key: string,
+  fallback: number,
+  problems: Problem[],
+  prefix: string,
+): number {
+  const v = raw[key];
+  if (v === undefined) return fallback;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
+    problems.push(`"${prefix}.${key}" must be a non-negative integer`);
+    return fallback;
+  }
+  return v;
+}
+
 function validate(raw: unknown, source: string): InstanceConfig {
   const problems: Problem[] = [];
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
@@ -115,18 +178,59 @@ function validate(raw: unknown, source: string): InstanceConfig {
     typeof r.sshUser === "string" && r.sshUser.trim() ? r.sshUser.trim() : "kunguru";
 
   const llmRaw = r.llm;
-  const llm = { apiUrl: "", baseUrl: "", providers: [] as string[], model: "" };
+  const llm = {
+    apiUrl: "",
+    baseUrl: "",
+    providers: [] as string[],
+    model: "",
+    reasoningEffort: DEFAULT_REASONING_EFFORT as ReasoningEffort,
+    keysFile: "",
+    keyPolicy: { maxConcurrent: 16, requestsPerMinute: 600, tokensPerDay: 0 },
+  };
   if (typeof llmRaw !== "object" || llmRaw === null) {
-    problems.push(`"llm" must be an object with apiUrl/baseUrl/providers/model`);
+    problems.push(
+      `"llm" must be an object with apiUrl/baseUrl/providers/model/keysFile`,
+    );
   } else {
     const l = llmRaw as Record<string, unknown>;
     llm.apiUrl = str(l, "apiUrl", problems);
     llm.baseUrl = str(l, "baseUrl", problems);
     llm.model = str(l, "model", problems);
+    // Optional: absent means the fleet default (DEFAULT_REASONING_EFFORT).
+    if (l.reasoningEffort !== undefined) {
+      const effort = typeof l.reasoningEffort === "string" ? l.reasoningEffort.trim().toLowerCase() : "";
+      if (!REASONING_EFFORTS.includes(effort as ReasoningEffort)) {
+        problems.push(
+          `"llm.reasoningEffort" must be one of ${REASONING_EFFORTS.join(", ")} (got ${JSON.stringify(l.reasoningEffort)})`,
+        );
+      } else {
+        llm.reasoningEffort = effort as ReasoningEffort;
+      }
+    }
+    llm.keysFile = str(l, "keysFile", problems);
+    if (llm.keysFile && !llm.keysFile.startsWith("/")) {
+      problems.push(`"llm.keysFile" must be an absolute path`);
+    }
     if (!Array.isArray(l.providers) || l.providers.length === 0 || l.providers.some((p) => typeof p !== "string" || !p.trim())) {
       problems.push(`"llm.providers" must be a non-empty array of strings`);
     } else {
       llm.providers = (l.providers as string[]).map((p) => p.trim());
+    }
+    if (l.keyPolicy !== undefined) {
+      if (typeof l.keyPolicy !== "object" || l.keyPolicy === null || Array.isArray(l.keyPolicy)) {
+        problems.push(`"llm.keyPolicy" must be an object`);
+      } else {
+        const kp = l.keyPolicy as Record<string, unknown>;
+        llm.keyPolicy.maxConcurrent = nonNegInt(
+          kp, "maxConcurrent", llm.keyPolicy.maxConcurrent, problems, "llm.keyPolicy",
+        );
+        llm.keyPolicy.requestsPerMinute = nonNegInt(
+          kp, "requestsPerMinute", llm.keyPolicy.requestsPerMinute, problems, "llm.keyPolicy",
+        );
+        llm.keyPolicy.tokensPerDay = nonNegInt(
+          kp, "tokensPerDay", llm.keyPolicy.tokensPerDay, problems, "llm.keyPolicy",
+        );
+      }
     }
   }
 
@@ -236,7 +340,7 @@ function load(): InstanceConfig {
 }
 
 // Loaded once at module import: any process that pulls in config (directly or via
-// bifrost/inventory) validates before doing anything else.
+// llm/inventory) validates before doing anything else.
 export const config: InstanceConfig = load();
 
 export function sshTargetForHost(name: string): string {

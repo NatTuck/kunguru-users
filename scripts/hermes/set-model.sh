@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # hermes/set-model.sh  (run as root on the user's host over `sudo bash -s`)
 #
-# Switches a tenant's default LLM model (a Bifrost `provider/name` id) and
+# Switches a tenant's default LLM model (a gateway model id) and
 # restarts the Hermes gateway so the new default takes effect. Lightweight on
 # purpose: unlike hermes/ensure.sh it does NOT reinstall/update the agent or
 # re-converge plugins/skills; it only rewrites model.default and restarts.

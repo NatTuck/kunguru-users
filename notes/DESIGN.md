@@ -14,7 +14,7 @@ We need to build an app that manages our user accounts and can setup,
 teardown, export, and import the above.
 
 - A deployment may be to one or more servers.
-- We use a https://docs.getbifrost.ai/ gateway to configure LLM providers,
+- We use the Olla gateway (github.com/NatTuck/olla) to configure LLM providers,
 provide LLM access for the Hermes agents, track usage by user, and possibly
 enforce quotas. Optimally, we want to do model renaming here so we can
 transparently switch models at least for the hosted version.

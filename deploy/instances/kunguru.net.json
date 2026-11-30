@@ -10,10 +10,13 @@
   "sshUser": "kunguru",
   "xmppDomain": "chat.kunguru.net",
   "llm": {
-    "apiUrl": "http://127.0.0.1:8181",
+    "apiUrl": "http://127.0.0.1:40114",
     "baseUrl": "https://llm.kunguru.net/v1",
-    "providers": ["kimi", "raven"],
-    "model": "default-model"
+    "providers": ["raven"],
+    "model": "default-model",
+    "reasoningEffort": "low",
+    "keysFile": "/etc/olla/keys.yaml",
+    "keyPolicy": { "maxConcurrent": 16, "requestsPerMinute": 600, "tokensPerDay": 0 }
   },
   "hosts": [
     { "name": "drongo", "role": "admin", "sshTarget": "localhost" },

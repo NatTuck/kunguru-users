@@ -1,13 +1,13 @@
 # ACME / TLS for account and static-site hosts
 
 The account/site vhost (`kunguru-user-sites`), the admin app vhost
-(`kunguru-users`), and the Bifrost vhost (`bifrost-llm`) all reuse one cert,
+(`kunguru-users`), and the gateway vhost (`olla-llm`) all reuse one cert,
 `/etc/letsencrypt/live/<sitesCert>/`, issued and renewed here.
 
 ## What it covers
 
 ```
-*.kunguru.net          users. (app), llm. (Bifrost), <account>.,
+*.kunguru.net          users. (app), llm. (gateway), <account>.,
                        <account>-dev., <account>-agent., <label>. (static sites)
 *.users.kunguru.net    only for the retired-host redirect (drop with it)
 ```
@@ -48,7 +48,7 @@ record to let it become visible at Joker's nameservers.
 
 ## Credentials
 
-Per-zone, root:root 0600 shell env file (matches `/etc/bifrost/env`):
+Per-zone, root:root 0600 shell env file (one per ACME zone):
 
 ```sh
 # /etc/letsencrypt/secrets/kunguru.net.env

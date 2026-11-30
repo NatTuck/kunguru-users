@@ -100,11 +100,11 @@ import { reconcileSites } from "./nginx";
 import { refreshModelsAndRestartWebuis } from "./models";
 import { BASE_DOMAIN } from "./inventory";
 import {
-  BIFROST_PROVIDERS,
   HERMES_MODEL,
   listCatalogModels,
+  LLM_PROVIDERS,
   XMPP_DOMAIN,
-} from "./bifrost";
+} from "./llm";
 
 export const api = Router();
 
@@ -168,10 +168,10 @@ function currentUserId(res: {
   return res.locals.session?.user.id;
 }
 
-// --- Default model (Bifrost catalog) ---
-// A tenant's Hermes default model is a Bifrost `<provider>/<name>` id. The
-// catalog is read server-side with the gateway's admin credentials; tenants
-// only see models from the providers their per-user key is scoped to.
+// --- Default model (gateway catalog) ---
+// A tenant's Hermes default model is a gateway model id (or the instance's
+// provider-independent alias). The catalog is read server-side with the app's
+// own gateway key; tenants only see models their key may use.
 
 interface ModelView {
   current: string | null;
@@ -179,20 +179,21 @@ interface ModelView {
   models: { id: string; name: string; provider: string }[];
 }
 
-// Hermes model ids are `provider/name` (e.g. `kimi/k3`), while the Bifrost
-// catalog reports those two fields separately. Map to the id agents actually
-// use, and keep only providers the per-user key is scoped to.
+// Gateway model ids are whatever Olla routes (native names, or the instance's
+// provider-independent alias). Keep only models served by an endpoint this
+// instance allows; entries the gateway does not attribute to an endpoint (the
+// synthetic default alias) are kept.
 function allowedModels(
-  catalog: { name: string; provider: string }[],
+  catalog: { id: string; provider: string }[],
 ): { id: string; name: string; provider: string }[] {
   return catalog
-    .filter((m) => BIFROST_PROVIDERS.includes(m.provider))
-    .map((m) => ({ id: `${m.provider}/${m.name}`, name: m.name, provider: m.provider }));
+    .filter((m) => !m.provider || LLM_PROVIDERS.includes(m.provider))
+    .map((m) => ({ id: m.id, name: m.id, provider: m.provider }));
 }
 
-// A provider-independent default is a bare Bifrost routing alias (e.g.
-// `default-model`) resolved by the gateway at request time; it is deliberately
-// NOT part of any provider's catalog, so surface it explicitly for the pickers.
+// A provider-independent default is a bare Olla alias (e.g. `default-model`)
+// resolved by the gateway at request time; it is deliberately NOT part of the
+// endpoint catalogue, so surface it explicitly for the pickers.
 function withDefault(
   models: { id: string; name: string; provider: string }[],
   fallback: string,
@@ -237,10 +238,10 @@ async function setModelFor(
     });
     return;
   }
-  // The instance default may be a provider-independent routing alias that is
-  // absent from the catalog; accept it without a catalog/provider check.
+  // The instance default may be a provider-independent alias that is absent
+  // from the catalog; accept it without a catalog/provider check.
   if (picked !== HERMES_MODEL) {
-    if (!catalog.some((m) => `${m.provider}/${m.name}` === picked)) {
+    if (!catalog.some((m) => m.id === picked)) {
       res.status(400).json({ error: "unknown model" });
       return;
     }
@@ -642,8 +643,8 @@ api.post("/users/:id/disable", requireAuth, requireAdmin, async (req, res) => {
   setUserEnabled(db, id, false);
 
   // Keep the Snikket account (identity/affiliation) but neutralize it by
-  // randomizing its password, and cut the user's Hermes agent off: deactivate
-  // its Bifrost key and stop its gateway. The random value is never shown or
+  // randomizing its password, and cut the user's Hermes agent off: revoke its
+  // gateway key and stop its gateway. The random value is never shown or
   // stored.
   let provisioning: unknown = null;
   const account = getAccountForUser(db, id);
@@ -891,7 +892,7 @@ api.post("/users/:id/repair", requireAuth, requireAdmin, (req, res) => {
 
 // Reset password: rotates the shared web/XMPP password and re-syncs Snikket
 // (the tenant's chat identity). The Hermes agent has its own Snikket account
-// and Bifrost key, so it is untouched by a password reset.
+// and gateway key, so it is untouched by a password reset.
 api.post("/users/:id/reset-password", requireAuth, requireAdmin, async (req, res) => {
   const id = parseId(req.params.id);
   if (id == null) {
@@ -993,10 +994,10 @@ api.post("/users/:id/message", requireAuth, requireAdmin, async (req, res) => {
 });
 
 // --- Upstream model refresh (admin) ---
-// Re-lists the gateway's upstream provider models and restarts every tenant's
-// WebUI so it drops its cached catalog. Needed because Bifrost does not re-list
-// providers on a schedule: a model renamed at an upstream (e.g. a vLLM
-// served-model-name change) stays invisible to `/v1/models` until refreshed.
+// Olla discovers upstream models on its own schedule (and on endpoint
+// recovery), so the gateway side is a no-op here; what the action still does is
+// restart every tenant's WebUI so it drops its cached catalog, and re-read the
+// catalog for the response.
 api.post("/models/refresh", requireAuth, requireAdmin, async (_req, res) => {
   try {
     res.json(await refreshModelsAndRestartWebuis());
@@ -1635,7 +1636,7 @@ function agentAccountView(
   };
   if (u.kind === "group") {
     view.agent = {
-      configured: !!t.account.bifrost_vk_id,
+      configured: !!t.account.llm_key_hash,
       enabled: t.account.agent_enabled === 1,
     };
   }
@@ -1970,7 +1971,7 @@ function groupView(db: ReturnType<typeof getDb>, row: GroupRow): GroupView {
     provisioned: !!account,
     host: account?.host.name ?? null,
     status: account?.status ?? null,
-    agent: !!account?.bifrost_vk_id,
+    agent: !!account?.llm_key_hash,
     agent_enabled: account?.agent_enabled ?? 0,
   };
 }
@@ -1994,7 +1995,7 @@ function groupViewFrom(
     provisioned: !!account,
     host: account?.host.name ?? null,
     status: account?.status ?? null,
-    agent: !!account?.bifrost_vk_id,
+    agent: !!account?.llm_key_hash,
     agent_enabled: account?.agent_enabled ?? 0,
   };
 }
@@ -2316,7 +2317,7 @@ api.post("/groups/:id/enable", requireAuth, async (req, res) => {
     }
     if (account.agent_enabled === 1) {
       try {
-        agentJobId = account.bifrost_vk_id
+        agentJobId = account.llm_key_hash
           ? startGroupAgentServices({
               group: found.access.group,
               createdBy: currentUser(res)?.id ?? null,
@@ -2416,7 +2417,7 @@ api.post("/groups/:id/agent", requireAuth, (req, res) => {
   const createdBy = currentUser(res)?.id ?? null;
   try {
     const { jobId } = enabled
-      ? account.bifrost_vk_id
+      ? account.llm_key_hash
         ? startGroupAgentServices({ group: found.access.group, createdBy })
         : startGroupAgent({ group: found.access.group, createdBy })
       : stopGroupAgentServices({ group: found.access.group, createdBy });

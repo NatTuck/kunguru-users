@@ -3,7 +3,7 @@
 # Copy to `group.conf` (gitignored) and edit. No secrets live here.
 #
 # With exactly one host, bootstrap skips the WireGuard steps (there are no
-# peers); nginx, Snikket, and Bifrost all run on the same machine. See
+# peers); nginx, Snikket, and Olla all run on the same machine. See
 # notes/topology.md §2.2.
 
 BOOTSTRAP_SSH_USER="kunguru"
@@ -32,11 +32,21 @@ SNIKKET_ADMIN_EMAIL=""
 SNIKKET_TWEAK_HTTP_PORT="5080"
 SNIKKET_TWEAK_HTTPS_PORT="5443"
 
-# --- Bifrost (same host) ---
-BIFROST_HOST="solo"
-BIFROST_DOMAIN="llm.solo.example.net"
-BIFROST_PORT="8181"
-BIFROST_CORS_ORIGINS="https://*.solo.example.net"
+# --- Olla LLM gateway (same host) ---
+OLLA_HOST="solo"
+OLLA_DOMAIN="llm.solo.example.net"
+OLLA_PORT="40114"
+# Release tag of the gateway build to install (github.com/NatTuck/olla).
+OLLA_VERSION="v0.1.0-kunguru.4"
+# Secret-free tracked config, rendered on the gateway. Copy
+# olla/kunguru.net/config.yaml.tmpl to olla/<your-instance>/ and edit it.
+OLLA_CONFIG_TEMPLATE="olla/kunguru.net/config.yaml.tmpl"
+# Upstream the gateway proxies to (a local pool or a cloud endpoint).
+OLLA_UPSTREAM_NAME="local"
+OLLA_UPSTREAM_URL="https://raven.ferrus.net"
+# Bearer token for the gateway -> upstream hop. SECRET: set it in the untracked
+# group.conf, never in this example.
+OLLA_UPSTREAM_TOKEN=""
 
 # --- Host roles: exactly one hub ---
 declare -A HOST_ROLES=(

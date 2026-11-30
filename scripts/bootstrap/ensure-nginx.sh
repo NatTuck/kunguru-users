@@ -10,17 +10,19 @@
 #                  so Snikket's own cert manager can solve HTTP-01)
 #        * :443 -> when Snikket's certs exist, terminate TLS with them and proxy
 #                  to Snikket's HTTPS tweak port (verify-off upstream)
-#   4. reject unknown HTTPS hostnames (ssl_reject_handshake default)
-#   5. reload nginx
+#   4. write the Olla gateway vhost when OLLA_DOMAIN is set
+#   5. reject unknown HTTPS hostnames (ssl_reject_handshake default)
+#   6. reload nginx
 #
 # TLS model: Snikket's cert-manager is the single ACME owner for the Snikket
 # hostnames; nginx reuses those certs (no certbot for these names), so the two
-# ACME clients can never fight over HTTP-01.
+# ACME clients can never fight over HTTP-01. certbot owns the gateway name.
 #
 # Required env: SNIKKET_DOMAIN
 #   SNIKKET_TWEAK_HTTP_PORT (5080) SNIKKET_TWEAK_HTTPS_PORT (5443)
 #   WG_IFACE (for DNAT strip)      DNAT_TARGETS (default 10.0.1.2)
 #   SNIKKET_SERVER_CONTAINER (snikket)
+#   OLLA_DOMAIN (optional)  OLLA_PORT (40114)
 
 need SNIKKET_DOMAIN
 
@@ -43,8 +45,8 @@ http_port="${SNIKKET_TWEAK_HTTP_PORT:-5080}"
 https_port="${SNIKKET_TWEAK_HTTPS_PORT:-5443}"
 wg_iface="${WG_IFACE:-wg0}"
 container="${SNIKKET_SERVER_CONTAINER:-snikket}"
-bifrost_domain="${BIFROST_DOMAIN:-}"
-bifrost_port="${BIFROST_PORT:-8181}"
+olla_domain="${OLLA_DOMAIN:-}"
+olla_port="${OLLA_PORT:-40114}"
 wg_conf="/etc/wireguard/${wg_iface}.conf"
 
 apt_ensure nginx certbot python3-certbot-nginx
@@ -193,95 +195,108 @@ rm -f "$tmp"
 [[ -e "/etc/nginx/sites-enabled/${site}" ]] || ln -s "$vhost" "/etc/nginx/sites-enabled/${site}"
 
 # ---------------------------------------------------------------------------
-# Bifrost LLM gateway vhost (optional; present only when BIFROST_DOMAIN is set)
+# Olla LLM gateway vhost (optional; present only when OLLA_DOMAIN is set)
 # ---------------------------------------------------------------------------
-# Serves https://<BIFROST_DOMAIN> -> the Bifrost container on 127.0.0.1:
-#   * :80  -> ACME webroot (certbot certonly --webroot) + proxy
+# Serves https://<OLLA_DOMAIN> -> the Olla service on 127.0.0.1:
+#   * :80  -> ACME webroot (certbot certonly --webroot), then redirect to HTTPS
 #   * :443 -> when a certbot cert exists for the name, terminate TLS with it and
-#             proxy with streaming-safe settings (SSE / WebSocket)
+#             proxy with streaming-safe settings (SSE / WebSocket). The legacy
+#             OpenAI paths (`/v1/*`) map onto Olla's proxy mount, so every agent
+#             keeps its existing HERMES_LLM_BASE_URL (https://<domain>/v1).
 # certbot is the ACME owner here (Snikket names are never touched by it).
-if [[ -n "${bifrost_domain}" ]]; then
+if [[ -n "${olla_domain}" ]]; then
   mkdir -p /var/www/certbot
-  bsite="bifrost-${bifrost_domain%%.*}"
-  bvhost="/etc/nginx/sites-available/${bsite}"
-  has_bcert=0
-  if [[ -f "/etc/letsencrypt/live/${bifrost_domain}/fullchain.pem" && \
-        -f "/etc/letsencrypt/live/${bifrost_domain}/privkey.pem" ]]; then
-    has_bcert=1
+  osite="olla-${olla_domain%%.*}"
+  ovhost="/etc/nginx/sites-available/${osite}"
+  has_ocert=0
+  if [[ -f "/etc/letsencrypt/live/${olla_domain}/fullchain.pem" && \
+        -f "/etc/letsencrypt/live/${olla_domain}/privkey.pem" ]]; then
+    has_ocert=1
   fi
   tmp="$(mktemp)"
   {
     cat <<EOF
-# Bifrost gateway (${bifrost_domain}) behind nginx -- managed by kunguru bootstrap.
-# HTTP: ACME webroot + proxy to the Bifrost container.
+# Olla gateway (${olla_domain}) behind nginx -- managed by kunguru bootstrap.
+# HTTP: ACME webroot, then redirect.
 server {
     listen 80;
     listen [::]:80;
-    server_name ${bifrost_domain};
+    server_name ${olla_domain};
 
     location /.well-known/acme-challenge/ {
         root /var/www/certbot;
     }
 
     location / {
-        proxy_pass http://127.0.0.1:${bifrost_port}/;
-        proxy_set_header Host              \$host;
-        proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_set_header Cookie            \$kunguru_cookie;
-        client_max_body_size 104857616;
-        proxy_http_version 1.1;
-        proxy_buffering off;
-        proxy_request_buffering off;
-        proxy_read_timeout 300s;
-        proxy_send_timeout 300s;
-        proxy_set_header Connection \$http_connection;
-        proxy_set_header Upgrade \$http_upgrade;
+        return 301 https://\$host\$request_uri;
     }
 }
 EOF
-    if (( has_bcert )); then
+    if (( has_ocert )); then
       cat <<EOF
 
 # HTTPS: terminate TLS with the certbot certificate; streaming-safe proxy.
 server {
     listen 443 ssl;
     listen [::]:443 ssl;
-    server_name ${bifrost_domain};
+    server_name ${olla_domain};
 
-    ssl_certificate     /etc/letsencrypt/live/${bifrost_domain}/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/${bifrost_domain}/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/live/${olla_domain}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${olla_domain}/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
 
-    location / {
-        proxy_pass http://127.0.0.1:${bifrost_port}/;
+    # Legacy OpenAI paths, which is what the agents and the app call.
+    location /v1/ {
+        rewrite ^/v1/(.*)\$ /olla/proxy/v1/\$1 break;
+        proxy_pass http://127.0.0.1:${olla_port};
+        proxy_http_version 1.1;
         proxy_set_header Host              \$host;
-        proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
+        # Overwrite, never append: an appended value lets a client prepend a
+        # spoofed address, which the login rate limit would then key on.
+        proxy_set_header X-Forwarded-For   \$remote_addr;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header Cookie            \$kunguru_cookie;
-        client_max_body_size 104857616;
-        proxy_http_version 1.1;
         proxy_buffering off;
         proxy_request_buffering off;
-        proxy_read_timeout 300s;
-        proxy_send_timeout 300s;
-        proxy_set_header Connection \$http_connection;
-        proxy_set_header Upgrade \$http_upgrade;
+        proxy_read_timeout 1800s;
+        proxy_send_timeout 1800s;
+        client_max_body_size 64m;
+    }
+
+    # Olla's own paths (proxy, models, and the gated dashboard/usage views).
+    location / {
+        proxy_pass http://127.0.0.1:${olla_port};
+        proxy_http_version 1.1;
+        proxy_set_header Host              \$host;
+        proxy_set_header X-Forwarded-For   \$remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Cookie            \$kunguru_cookie;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 1800s;
+        proxy_send_timeout 1800s;
+        client_max_body_size 64m;
     }
 }
 EOF
     fi
   } >"$tmp"
   changed=0
-  if [[ -f "$bvhost" ]] && cmp -s "$bvhost" "$tmp"; then
-    log "nginx bifrost vhost unchanged"
+  if [[ -f "$ovhost" ]] && cmp -s "$ovhost" "$tmp"; then
+    log "nginx olla vhost unchanged"
   else
-    install -m 0644 -o root -g root "$tmp" "$bvhost"
+    install -m 0644 -o root -g root "$tmp" "$ovhost"
     changed=1
-    log "wrote nginx bifrost vhost: ${bvhost}"
+    log "wrote nginx olla vhost: ${ovhost}"
   fi
   rm -f "$tmp"
-  [[ -e "/etc/nginx/sites-enabled/${bsite}" ]] || ln -s "$bvhost" "/etc/nginx/sites-enabled/${bsite}"
+  [[ -e "/etc/nginx/sites-enabled/${osite}" ]] || ln -s "$ovhost" "/etc/nginx/sites-enabled/${osite}"
+  # Retire the previous gateway's vhost symlink if an older bootstrap wrote one.
+  legacy="bifrost-${olla_domain%%.*}"
+  if [[ -e "/etc/nginx/sites-enabled/${legacy}" ]]; then
+    rm -f "/etc/nginx/sites-enabled/${legacy}"
+    log "retired legacy nginx vhost symlink: ${legacy}"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

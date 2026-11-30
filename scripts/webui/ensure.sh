@@ -14,8 +14,8 @@
 # Env:
 #   USERNAME (required)          HERMES_ACTION (ensure | stop; default ensure)
 #   WEBUI_PORT (required)        WEBUI_HOST (bind address; default 127.0.0.1)
-#   WEBUI_DEFAULT_MODEL          default LLM for new WebUI chats (Bifrost
-#                                `provider/name`); exported to the WebUI as
+#   WEBUI_DEFAULT_MODEL          default LLM for new WebUI chats (a gateway
+#                                model id); exported to the WebUI as
 #                                HERMES_WEBUI_DEFAULT_MODEL
 #   WEBUI_TRUSTED_PROXIES        WEBUI_LOGOUT_URL (both optional)
 #   WEBUI_GROUP_PROFILE_MAP      JSON map pinning a group account's sessions to

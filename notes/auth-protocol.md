@@ -197,7 +197,7 @@ app.get("/private", (req, res) => {
 - `next` is validated by the auth server; do not construct cross-site targets.
 - Keep `Remote-*` out of logs if you log request headers.
 - **Every vhost that proxies to an upstream must strip `kunguru_sid`** (the
-  repo-managed user-sites, Snikket, and Bifrost vhosts do; the auth app is the
+  repo-managed user-sites, Snikket, and Olla vhosts do; the auth app is the
   only one that keeps it). The broad `Domain=<base>` cookie is fail-open: any
   hand-managed/legacy vhost that forgets the strip will hand the session cookie
   to its upstream. Audit all vhosts before broadening the cookie on a host.

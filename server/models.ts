@@ -2,12 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getDb, listActiveAccountUsers } from "./db";
 import { SCRIPTS_DIR, SSH_USER } from "./inventory";
-import {
-  BIFROST_PROVIDERS,
-  listCatalogModels,
-  refreshProviderModels,
-  type CatalogModel,
-} from "./bifrost";
+import { listCatalogModels, type CatalogModel } from "./llm";
 import { runRemote } from "./transport/run";
 
 export interface ProviderRefreshResult {
@@ -36,20 +31,6 @@ function errText(err: unknown): string {
 function tail(text: string, max = 500): string {
   const trimmed = text.trim();
   return trimmed.length > max ? `…${trimmed.slice(-max)}` : trimmed;
-}
-
-/** Re-lists every configured upstream provider's models in Bifrost. */
-async function refreshUpstreamModels(): Promise<ProviderRefreshResult[]> {
-  const results: ProviderRefreshResult[] = [];
-  for (const provider of BIFROST_PROVIDERS) {
-    try {
-      await refreshProviderModels(provider);
-      results.push({ provider, ok: true });
-    } catch (err) {
-      results.push({ provider, ok: false, error: errText(err) });
-    }
-  }
-  return results;
 }
 
 /**
@@ -96,21 +77,22 @@ async function restartAllWebuis(): Promise<WebuiRestartResult[]> {
 }
 
 /**
- * Admin "refresh models" operation: re-list the gateway's upstream provider
- * models (so renames at a self-hosted upstream show up for every virtual key),
- * then restart every active tenant's WebUI to drop its cached catalog.
+ * Admin "refresh models" operation: re-read the gateway catalogue and restart
+ * every active tenant's WebUI so it drops its cached model list. Olla discovers
+ * upstream models itself (interval + endpoint recovery), so there is no
+ * provider-refresh call to make.
  */
 export async function refreshModelsAndRestartWebuis(): Promise<ModelsRefreshResult> {
-  const providers = await refreshUpstreamModels();
+  const providers: ProviderRefreshResult[] = [];
 
   let models: CatalogModel[] = [];
   try {
     models = await listCatalogModels();
   } catch {
-    // Best-effort: provider refresh results still convey what happened.
+    // Best-effort: the WebUI restarts still convey what happened.
   }
 
   const webuis = await restartAllWebuis();
-  const ok = providers.every((p) => p.ok) && webuis.every((w) => w.ok);
+  const ok = webuis.every((w) => w.ok);
   return { providers, models, webuis, ok };
 }

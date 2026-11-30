@@ -5,8 +5,8 @@
 #   * passwordless ssh access for the controller (ssh-access)
 #   * WireGuard hub adopt/verify (wireguard)
 #   * Snikket containers on the gateway (snikket)
-#   * Bifrost LLM gateway containers on the gateway (bifrost)
-#   * nginx owning 80/443 + Snikket/Bifrost reverse proxies (nginx)
+#   * the Olla LLM gateway on the gateway (olla)
+#   * nginx owning 80/443 + Snikket/Olla reverse proxies (nginx)
 #
 # Run it from ANY machine that can reach the group over ssh (it does not need
 # to be the host the web app runs on):
@@ -85,7 +85,7 @@ echo "  wg:    $(ip -brief addr show 2>/dev/null | grep -q wg && echo up || echo
 echo "  docker:$(command -v docker >/dev/null && docker --version || echo none)"
 echo "  nginx: $(command -v nginx >/dev/null && nginx -v 2>&1 || echo none)"
   echo "  snikket:$(docker inspect snikket >/dev/null 2>&1 && echo containers-present || (test -d /etc/snikket && echo config-only || echo none))"
-  echo "  bifrost:$(b=$(docker inspect -f '{{.State.Running}}' bifrost 2>/dev/null); case "$b" in true) echo up;; false) echo down;; *) echo none;; esac)"'
+  echo "  olla:  $(systemctl is-active olla 2>/dev/null || echo none)"'
   ssh -o BatchMode=yes -o ConnectTimeout=10 "${user}@${rhost}" 'sudo -n bash -s' <<<"$stmt"
 }
 
@@ -180,15 +180,28 @@ apply_step_snikket() {
     SNIKKET_TWEAK_HTTPS_PORT="${SNIKKET_TWEAK_HTTPS_PORT:-5443}"
 }
 
-apply_step_bifrost() {
-  local bhost="${BIFROST_HOST:-$HUB}"
-  step "bifrost (${bhost})"
-  run_remote "$BOOTSTRAP_SSH_USER" "${SSH_BY_HOST[$bhost]}" ensure-bifrost.sh \
-    BIFROST_PORT="${BIFROST_PORT:-8181}" \
-    BIFROST_IMAGE="${BIFROST_IMAGE:-maximhq/bifrost:v2.0.0}" \
-    BIFROST_DOMAIN="${BIFROST_DOMAIN:-}" \
-    BIFROST_ADMIN_USERNAME="${BIFROST_ADMIN_USERNAME:-admin}" \
-    BIFROST_CORS_ORIGINS="${BIFROST_CORS_ORIGINS:-*}"
+apply_step_olla() {
+  local ohost="${OLLA_HOST:-$HUB}"
+  local template="${OLLA_CONFIG_TEMPLATE:-}"
+  local tpl_b64=""
+  if [[ -n "$template" ]]; then
+    local tpl_path="$DIR/../$template"
+    [[ -f "$tpl_path" ]] || { echo "missing OLLA_CONFIG_TEMPLATE: $tpl_path" >&2; exit 1; }
+    tpl_b64="$(base64 < "$tpl_path" | tr -d '\n')"
+  fi
+  step "olla (${ohost})"
+  run_remote "$BOOTSTRAP_SSH_USER" "${SSH_BY_HOST[$ohost]}" ensure-olla.sh \
+    OLLA_REPO="${OLLA_REPO:-NatTuck/olla}" \
+    OLLA_VERSION="${OLLA_VERSION:-}" \
+    OLLA_PORT="${OLLA_PORT:-40114}" \
+    OLLA_BIND="${OLLA_BIND:-127.0.0.1}" \
+    OLLA_DOMAIN="${OLLA_DOMAIN:-}" \
+    OLLA_PROFILES_DIR="${OLLA_PROFILES_DIR:-/etc/olla/profiles}" \
+    OLLA_UPSTREAM_URL="${OLLA_UPSTREAM_URL:-}" \
+    OLLA_UPSTREAM_NAME="${OLLA_UPSTREAM_NAME:-raven}" \
+    OLLA_UPSTREAM_TOKEN="${OLLA_UPSTREAM_TOKEN:-}" \
+    OLLA_APP_KEY="${OLLA_APP_KEY:-}" \
+    OLLA_CONFIG_TEMPLATE_B64="$tpl_b64"
 }
 
 apply_step_nginx() {
@@ -198,8 +211,8 @@ apply_step_nginx() {
     SNIKKET_TWEAK_HTTP_PORT="${SNIKKET_TWEAK_HTTP_PORT:-5080}" \
     SNIKKET_TWEAK_HTTPS_PORT="${SNIKKET_TWEAK_HTTPS_PORT:-5443}" \
     WG_IFACE="$WG_IFACE" DNAT_TARGETS="${DNAT_TARGETS:-10.0.1.2}" \
-    BIFROST_DOMAIN="${BIFROST_DOMAIN:-}" \
-    BIFROST_PORT="${BIFROST_PORT:-8181}"
+    OLLA_DOMAIN="${OLLA_DOMAIN:-}" \
+    OLLA_PORT="${OLLA_PORT:-40114}"
 }
 
 # Wait for Snikket's cert-manager to obtain certs (proxied through nginx :80).
@@ -236,7 +249,7 @@ do_apply() {
     [[ "$ONLY" == "wireguard-peers" ]] && apply_step_wireguard_peers
   fi
   if [[ -z "$ONLY" || "$ONLY" == "snikket" ]]; then apply_step_snikket; fi
-  if [[ -z "$ONLY" || "$ONLY" == "bifrost" ]]; then apply_step_bifrost; fi
+  if [[ -z "$ONLY" || "$ONLY" == "olla" ]]; then apply_step_olla; fi
   if [[ -z "$ONLY" || "$ONLY" == "nginx" ]]; then apply_step_nginx; fi
 
   # Snikket's cert-manager obtains certs on its OWN schedule (startup + hourly
@@ -272,7 +285,7 @@ do_check() {
   echo "  hub:            $HUB ($PUBLIC_FQDN / $PUBLIC_IP)"
   echo "  ssh user:       $BOOTSTRAP_SSH_USER (init via ${INIT_SSH_USER:-<none>})"
   echo "  snikket domain: ${SNIKKET_DOMAIN:-<unset>} on ${SNIKKET_HOST}"
-  echo "  bifrost:        ${BIFROST_DOMAIN:-<unset>} on ${BIFROST_HOST:-$HUB}"
+  echo "  olla:           ${OLLA_DOMAIN:-<unset>} on ${OLLA_HOST:-$HUB}"
   if ((${#HOST_ROLES[@]} == 1)) || [[ "${SKIP_WIREGUARD:-0}" == "1" ]]; then
     echo "  wireguard:      skipped (single host or SKIP_WIREGUARD=1)"
   else

@@ -22,7 +22,7 @@ const ALLOWLIST = new Set(["server/config.ts"]);
 const isTest = (rel) => rel.endsWith(".test.ts") || rel.endsWith(".spec.ts");
 
 const IDENTITY_ENV =
-  /^(HERMES_LLM_BASE_URL|HERMES_MODEL|XMPP_DOMAIN|BIFROST_PROVIDERS|BIFROST_API_URL|KUNGURU_[A-Z0-9_]+)$/;
+  /^(HERMES_LLM_BASE_URL|HERMES_MODEL|XMPP_DOMAIN|KUNGURU_[A-Z0-9_]+)$/;
 // Non-identity KUNGURU_* operational overrides (not deployment identity).
 const ALLOWED_ENV = new Set(["KUNGURU_SCRIPTS_DIR"]);
 const FOREIGN = /\b(ironbeard|ferrus|deepseek|otter|goose)\b/i;

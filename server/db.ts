@@ -57,9 +57,12 @@ export interface Account {
   host_id: number;
   status: AccountStatus;
   last_job_id: number | null;
-  bifrost_vk_id: string | null;
-  // Per-tenant default Hermes model (Bifrost `provider/name`). NULL falls back
-  // to the instance-wide HERMES_MODEL; set when the user picks one in the UI.
+  // The account's Olla key entry (the name in the gateway's keys file; equal to
+  // the username) and the sha256 of its bearer token. NULL = no key yet.
+  llm_key_id: string | null;
+  llm_key_hash: string | null;
+  // Per-tenant default Hermes model (a gateway model id or alias). NULL falls
+  // back to the instance-wide HERMES_MODEL; set when the user picks one.
   hermes_model: string | null;
   // Fleet visibility, reconciled from each agent host: the recorded update
   // channel, the agent version banner, and whether the agent runs on the
@@ -180,7 +183,8 @@ export const SCHEMA = `
     host_id INTEGER NOT NULL REFERENCES hosts(id),
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active', 'failed')),
     last_job_id INTEGER REFERENCES jobs(id),
-    bifrost_vk_id TEXT,
+    llm_key_id TEXT,
+    llm_key_hash TEXT,
     hermes_model TEXT,
     agent_channel TEXT,
     agent_version TEXT,
@@ -247,8 +251,16 @@ function migrate(db: Database.Database): void {
     db.exec("ALTER TABLE static_sites ADD COLUMN apex INTEGER NOT NULL DEFAULT 0");
   }
   const acols = db.prepare("PRAGMA table_info(accounts)").all() as { name: string }[];
-  if (!acols.some((c) => c.name === "bifrost_vk_id")) {
-    db.exec("ALTER TABLE accounts ADD COLUMN bifrost_vk_id TEXT");
+  if (!acols.some((c) => c.name === "llm_key_id")) {
+    if (acols.some((c) => c.name === "bifrost_vk_id")) {
+      // Rename in place so existing ids survive (SQLite >= 3.25).
+      db.exec("ALTER TABLE accounts RENAME COLUMN bifrost_vk_id TO llm_key_id");
+    } else {
+      db.exec("ALTER TABLE accounts ADD COLUMN llm_key_id TEXT");
+    }
+  }
+  if (!acols.some((c) => c.name === "llm_key_hash")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN llm_key_hash TEXT");
   }
   if (!acols.some((c) => c.name === "hermes_model")) {
     db.exec("ALTER TABLE accounts ADD COLUMN hermes_model TEXT");
@@ -953,7 +965,8 @@ export function createAccount(
     host_id: hostId,
     status: "pending",
     last_job_id: null,
-    bifrost_vk_id: null,
+    llm_key_id: null,
+    llm_key_hash: null,
     hermes_model: null,
     agent_channel: null,
     agent_version: null,
@@ -976,12 +989,51 @@ export function setAccountStatus(
   );
 }
 
-export function setAccountVkId(
+/** Records the account's gateway key entry name + token hash (NULL = no key). */
+export function setAccountLlmKey(
   db: Database.Database,
   accountId: number,
-  vkId: string | null,
+  keyId: string | null,
+  hash: string | null,
 ): void {
-  db.prepare("UPDATE accounts SET bifrost_vk_id = ? WHERE id = ?").run(vkId, accountId);
+  db.prepare("UPDATE accounts SET llm_key_id = ?, llm_key_hash = ? WHERE id = ?").run(
+    keyId,
+    hash,
+    accountId,
+  );
+}
+
+export function getAccountLlmKey(
+  db: Database.Database,
+  accountId: number,
+): { id: string | null; hash: string | null } {
+  const row = db
+    .prepare("SELECT llm_key_id AS id, llm_key_hash AS hash FROM accounts WHERE id = ?")
+    .get(accountId) as { id: string | null; hash: string | null } | undefined;
+  return { id: row?.id ?? null, hash: row?.hash ?? null };
+}
+
+/** Every account that holds a gateway key (the keys-file desired set). */
+export function listLlmKeyAccounts(db: Database.Database): {
+  account_id: number;
+  username: string;
+  llm_key_id: string | null;
+  llm_key_hash: string | null;
+}[] {
+  return db
+    .prepare(
+      `SELECT a.id AS account_id, u.username AS username,
+              a.llm_key_id AS llm_key_id, a.llm_key_hash AS llm_key_hash
+       FROM accounts a JOIN users u ON u.id = a.user_id
+       WHERE a.llm_key_hash IS NOT NULL
+       ORDER BY a.id ASC`,
+    )
+    .all() as {
+    account_id: number;
+    username: string;
+    llm_key_id: string | null;
+    llm_key_hash: string | null;
+  }[];
 }
 
 export function setAccountAgentEnabled(

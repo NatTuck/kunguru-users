@@ -3,7 +3,7 @@
 # Joker DNS-01 via certbot's manual plugin. Run as root on the gateway.
 #
 # The certificate covers every hostname the account/site vhost (and the app and
-# Bifrost vhosts, which reuse it) serve:
+# gateway vhosts, which reuse it) serve:
 #   *.kunguru.net          users., llm., <account>., <account>-dev.,
 #                          <account>-agent., <label>. (static sites)
 #   *.users.kunguru.net    only for the retired-host redirect (drop with it)

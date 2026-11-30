@@ -1,0 +1,154 @@
+# Olla on raven: the local-model pool behind https://raven.ferrus.net.
+#
+# Tracked, secret-free desired state. Apply with:
+#   scripts/olla/apply-config.sh --ssh nat@raven.ferrus.net --instance raven
+#
+# raven is not a kunguru instance: it hosts the model pool, and the gateway
+# (drongo) reaches it as the static endpoint named "raven". Its config was
+# hand-managed before this file existed; the dashboard hash is substituted on
+# the host, so no secret is tracked here.
+#
+# Secrets are referenced by path, never inlined:
+#   /etc/olla/strata-token        bearer token for the kraken:8095 llama.cpp
+#   /etc/olla/dashboard-hash      dashboard password hash  (0600 root)
+#   /etc/olla/session-secret      dashboard session secret (0600 olla)
+#   /etc/olla/keys.yaml           tenant/operator API keys  (0600 olla)
+#
+# Bind loopback; nginx terminates TLS.
+server:
+  host: "127.0.0.1"
+  port: 40114
+  public: true
+
+discovery:
+  type: "static"
+  refresh_interval: 30s
+  static:
+    endpoints:
+      # --- the preferred four, in priority order -------------------------
+      # Priorities express the order default-model falls through, because
+      # proxy.load_balancer is "priority": only the highest routable tier is
+      # used, and the rest are fallbacks. Distinct values are required - equal
+      # priorities would be weighted-random within one tier instead.
+      - url: "http://typhon:8002"
+        name: "typhon-8002"
+        type: "vllm"
+        priority: 100
+        model_url: "/v1/models"
+        health_check_url: "/v1/models"
+        check_interval: 15s
+        check_timeout: 2s
+      - url: "http://typhon:8003"
+        name: "typhon-8003"
+        type: "vllm"
+        priority: 90
+        model_url: "/v1/models"
+        health_check_url: "/v1/models"
+        check_interval: 5s
+        check_timeout: 2s
+      - url: "http://pegasus:9931"
+        name: "pegasus-9931"
+        type: "llamacpp"
+        priority: 80
+        model_url: "/v1/models"
+        health_check_url: "/v1/models"
+        check_interval: 5s
+        check_timeout: 2s
+      - url: "http://kraken:8095"
+        name: "kraken-8095"
+        type: "llamacpp"
+        priority: 70
+        model_url: "/v1/models"
+        health_check_url: "/health"
+        check_interval: 5s
+        check_timeout: 2s
+        auth:
+          type: "bearer"
+          token_file: "/etc/olla/strata-token"
+      # --- remaining backends, outside the default-model order -----------
+      # Left at the historical priority: they are not alias targets, so they
+      # cannot enter default-model's candidate set, and their priority only
+      # matters for direct requests to the models they serve.
+      - url: "http://typhon:8004"
+        name: "typhon-8004"
+        type: "vllm"
+        priority: 100
+        model_url: "/v1/models"
+        health_check_url: "/v1/models"
+        check_interval: 5s
+        check_timeout: 2s
+      - url: "http://kraken:9931"
+        name: "kraken-9931"
+        type: "vllm"
+        priority: 100
+        model_url: "/v1/models"
+        health_check_url: "/v1/models"
+        check_interval: 5s
+        check_timeout: 2s
+  model_discovery:
+    enabled: true
+    interval: 5m
+
+# The pool's tenant-facing name. Every target is pinned to the endpoint that
+# serves it, so the preference is explicit here rather than inferred from
+# discovery, and a target stays routable even before discovery has seen it.
+#
+# All targets are pinned, so the alias is endpoint-scoped: if none of the four
+# is available the request is rejected (503) instead of being handed to some
+# other backend.
+#
+# The order is carried by the endpoint priorities above (8002 > 8003 > pegasus
+# > kraken-8095), not by list position. Olla resolves every target and lets the
+# balancer pick among the reachable ones.
+model_aliases:
+  default-model:
+    - "typhon-8002/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    - "typhon-8003/realderpz/Swift-1.5-Qwen3.8-27B-FP8"
+    - "pegasus-9931/ukisai/Swift-1.5-Qwen3.8-27B-GGUF:Q4_K_M"
+    - "kraken-8095/qwen3.8-flash-next-unsloth-ud-q5_k_xl"
+
+proxy:
+  # "priority" is what makes the four endpoints an ordered fallback chain:
+  # only the highest-priority routable endpoint is selected. Note that
+  # routable includes busy/warming, so a busy 8002 keeps the traffic rather
+  # than falling through to a healthy 8003.
+  load_balancer: "priority"
+  # vLLM (and llama.cpp) send response headers only once the first token
+  # exists, and a reasoning model on a large agent prompt can take longer
+  # than a minute to get there. The default 30s cut the connection just as
+  # the backend was about to answer, and the circuit breaker then failed
+  # every following request fast.
+  response_header_timeout: 600s
+
+auth:
+  enabled: true
+  keys_file: "/etc/olla/keys.yaml"
+  realm: "olla"
+
+usage:
+  enabled: true
+  dir: "/var/lib/olla/usage"
+  instance: "raven"
+  retention_days: 14
+  flush_interval: 5s
+  summarize_on_start: true
+
+dashboard:
+  enabled: true
+  access_policy:
+    allowed_cidrs: ["0.0.0.0/0", "::/0"]
+    allowed_hosts: ["raven.ferrus.net"]
+  auth:
+    enabled: true
+    # Substituted from /etc/olla/dashboard-hash by apply-config.sh.
+    password_hash: "@OLLA_DASHBOARD_PASSWORD_HASH@"
+    session_secret_file: "/etc/olla/session-secret"
+    session_ttl: 12h
+    secure_cookie: true
+    login_rate_limit: 5
+    trust_proxy_headers: true
+
+logging:
+  level: "info"
+  format: "json"
+  output: "stdout"

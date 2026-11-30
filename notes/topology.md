@@ -17,7 +17,7 @@ Related: `DESIGN.md` (problem statement), `expanded-design.md` (trust model),
 | Role | Runs |
 |---|---|
 | admin app | `kunguru-users` + its SQLite DB — always on the host that runs nginx, because `/internal/auth` is a loopback endpoint for nginx |
-| gateway | public nginx/TLS, the auth gate, Snikket, Bifrost |
+| gateway | public nginx/TLS, the auth gate, Snikket, Olla |
 | user server | tenant Linux accounts, Hermes agents, WebUIs, tenant apps, static docroots |
 
 Roles may overlap (`DESIGN.md`). A host row's `role` column is informational
@@ -61,7 +61,7 @@ requires a value (P1 makes it conditional).
 
 What runs where:
 
-- the admin app, nginx, Snikket, and Bifrost on the host;
+- the admin app, nginx, Snikket, and Olla on the host;
 - every account on the same host; apps and WebUIs bind `127.0.0.1`;
 - no WireGuard is needed (a single host has no peers to reach);
 - account routes proxy to `127.0.0.1:<port>` (`upstreamHost("localhost")`
@@ -143,7 +143,7 @@ Any change on `feature/groups` (Phase 2b/3) must keep these true:
 7. Do not assume there are two or more hosts, or that the gateway is not also a
    user server, anywhere in routes/auth/provisioning/reconcile.
 8. Anything new that runs per account must be memory-bounded: one host runs the
-   auth app + gateway + Snikket + Bifrost + every agent.
+   auth app + gateway + Snikket + Olla + every agent.
 
 ## 5. P1 status
 

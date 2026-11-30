@@ -1,0 +1,92 @@
+# Olla on drongo: the edge gateway behind https://llm.kunguru.net.
+#
+# Tracked, secret-free desired state. Apply with:
+#   scripts/olla/apply-config.sh --ssh kunguru@<gateway> --instance kunguru.net
+#
+# Secrets are referenced by path, never inlined:
+#   /etc/olla/raven-token        edge -> raven bearer token   (0600 olla)
+#   /etc/olla/dashboard-hash     dashboard password hash      (0600 root)
+#   /etc/olla/session-secret     dashboard session secret     (0600 olla)
+#   /etc/olla/keys.yaml          tenant/operator API keys     (0600 olla)
+#
+# Bind loopback; nginx terminates TLS.
+server:
+  host: "127.0.0.1"
+  port: 40114
+  public: true
+
+discovery:
+  type: "static"
+  refresh_interval: 30s
+  static:
+    endpoints:
+      # The local-model pool. raven's nginx maps /v1/* onto its own Olla.
+      - url: "https://raven.ferrus.net"
+        name: "raven"
+        type: "openai-compatible"
+        priority: 100
+        model_url: "/v1/models"
+        health_check_url: "/v1/models"
+        check_interval: 10s
+        check_timeout: 5s
+        auth:
+          type: "bearer"
+          token_file: "/etc/olla/raven-token"
+  model_discovery:
+    enabled: true
+    interval: 5m
+
+# Tenant-facing names. Agents pinned to "default-model" keep working.
+#
+# The target is endpoint-scoped ("<endpoint>/<model>"), pinned to the endpoint
+# named "raven", so this hop is explicit: the request goes to the pool with
+# model: "default-model" unchanged, and raven resolves its own default-model to
+# its ordered local pool (typhon-8002 > typhon-8003 > pegasus > kraken-8095).
+#
+# Because every target is pinned, the alias is endpoint-scoped and fails closed
+# (503) when raven is unavailable, rather than routing "default-model" as a
+# plain model name and landing somewhere unexpected.
+model_aliases:
+  default-model:
+    - "raven/default-model"
+
+proxy:
+  load_balancer: "least-connections"
+  # vLLM (and llama.cpp) send response headers only once the first token
+  # exists, and a reasoning model on a large agent prompt can take longer
+  # than a minute to get there. 600s covers a cold 255k prefill (~270s) with
+  # headroom and sits inside nginx's 1800s.
+  response_header_timeout: 600s
+
+auth:
+  enabled: true
+  keys_file: "/etc/olla/keys.yaml"
+  realm: "olla"
+
+usage:
+  enabled: true
+  dir: "/var/lib/olla/usage"
+  instance: "edge"
+  retention_days: 14
+  flush_interval: 5s
+  summarize_on_start: true
+
+dashboard:
+  enabled: true
+  access_policy:
+    allowed_cidrs: ["0.0.0.0/0", "::/0"]
+    allowed_hosts: ["llm.kunguru.net", "localhost"]
+  auth:
+    enabled: true
+    # Substituted from /etc/olla/dashboard-hash by apply-config.sh.
+    password_hash: "@OLLA_DASHBOARD_PASSWORD_HASH@"
+    session_secret_file: "/etc/olla/session-secret"
+    session_ttl: 12h
+    secure_cookie: true
+    login_rate_limit: 5
+    trust_proxy_headers: true
+
+logging:
+  level: "info"
+  format: "json"
+  output: "stdout"

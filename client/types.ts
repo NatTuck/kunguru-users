@@ -59,7 +59,7 @@ export interface GroupSummary {
   provisioned: boolean;
   host: string | null;
   status: "pending" | "active" | "failed" | null;
-  /** The group's Hermes agent has been provisioned (a Bifrost key exists). */
+  /** The group's Hermes agent has been provisioned (a gateway key exists). */
   agent: boolean;
   /** Whether the agent's gateway + WebUI are toggled on. */
   agent_enabled: number;
@@ -110,7 +110,7 @@ export interface MessageResult {
 }
 
 export interface CatalogModel {
-  name: string;
+  id: string;
   provider: string;
 }
 

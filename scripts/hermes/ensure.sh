@@ -4,8 +4,8 @@
 # for USERNAME:
 #   * enable-linger + a user systemd unit running the Hermes gateway
 #   * install the agent under ~/.hermes if absent (official installer)
-#   * point it at the LLM gateway (Bifrost): model.provider custom + base URL +
-#     default model, and store the per-user virtual key (env HERMES_LLM_API_KEY)
+#   * point it at the LLM gateway (Olla): model.provider custom + base URL +
+#     default model, and store the per-user gateway key (env HERMES_LLM_API_KEY)
 #   * restrict the WebUI model picker to configured providers
 #     (providers.only_configured) so auto-detected providers -- keyless
 #     opencode-free, ambient provider keys -- do not clutter every tenant
@@ -259,7 +259,7 @@ if [[ -n "${HERMES_LLM_BASE_URL:-}" ]]; then
   # host (keyless opencode-free, ambient provider keys, ...) and ignores the
   # agent's providers.<id>.enabled flag. only_configured keeps the picker to the
   # active provider plus explicitly configured ones, so a tenant sees the
-  # Bifrost gateway rather than a pile of unrelated providers.
+  # Olla gateway rather than a pile of unrelated providers.
   run_as_user "hermes config set providers.only_configured true >/dev/null"
 fi
 # model.default is RECONCILED, not forced: a tenant may have changed it in the
@@ -274,6 +274,33 @@ if [[ -n "${HERMES_MODEL:-}" ]]; then
 fi
 if [[ -n "${HERMES_LLM_API_KEY:-}" ]]; then
   run_as_user "hermes config set model.api_key '${HERMES_LLM_API_KEY}' >/dev/null"
+fi
+# agent.reasoning_effort is FORCED, unlike model.default above. A tenant picking
+# a model is a supported choice; asking for a reasoning level the backend
+# rejects is not - it comes back as a 400 that the gateway does not fail over,
+# so every turn fails instead of degrading. The instance pins one value
+# (llm.reasoningEffort) that every backend behind the default model accepts.
+# A repair writes the file but (by design) does not restart a running agent, so
+# the new value takes effect at the next start.
+if [[ -n "${HERMES_REASONING_EFFORT:-}" ]]; then
+  run_as_user "hermes config set agent.reasoning_effort '${HERMES_REASONING_EFFORT}' >/dev/null"
+
+  # Auxiliary lanes do NOT inherit agent.reasoning_effort: each reads its own
+  # auxiliary.<task>.reasoning_effort, whose built-in default is "" (= provider
+  # default, which is the value the backend rejects). Set it per task; the MoA
+  # slots and memory_query_rewrite omit the key by design and are left alone.
+  for aux_task in vision compression skills_hub approval mcp title_generation \
+                  tts_audio_tags triage_specifier kanban_decomposer \
+                  profile_describer goal_judge curator monitor background_review; do
+    run_as_user "hermes config set auxiliary.${aux_task}.reasoning_effort '${HERMES_REASONING_EFFORT}' >/dev/null"
+  done
+
+  # The title lane is the one aux task that cannot honour that key: it disables
+  # reasoning in code (reasoning_config={"enabled": False}, i.e. reasoning_effort
+  # "none"), which a backend that only accepts low/high/max rejects, and Hermes's
+  # reasoning-field retry does not recognise that wording. Keeping the derived
+  # title (no model call) is the supported way to run the lane without it.
+  run_as_user "hermes config set auxiliary.title_generation.model_upgrade_enabled false >/dev/null"
 fi
 
 # --- XMPP: write .env + enable the plugin ---

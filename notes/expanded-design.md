@@ -50,12 +50,12 @@ more than one).
   and the remaining gaps.
 - Public gateway + one or more private servers (residential/business links, VPNed to
   the gateway) — the reference config.
-- LLMs locally, from cloud providers, or a mix — through the Bifrost gateway
-  (https://docs.getbifrost.ai/) which does model renaming, per-user usage/quota,
-  and is the intended LLM chokepoint for hosted agents. The gateway itself is
-  **deployed** as a core component in the initial-install bootstrap (see
-  "Snikket / Bifrost integration" below); the *mix* of providers behind it is
-  the future part.
+- LLMs locally, from cloud providers, or a mix — through the Olla gateway
+  (github.com/NatTuck/olla) which does model aliasing/renaming, per-user keys
+  with limits and usage tracking, and is the intended LLM chokepoint for hosted
+  agents. The gateway itself is **deployed** as a core component in the
+  initial-install bootstrap (see "Snikket / Olla integration" below); the *mix*
+  of providers behind it is the future part.
 
 ## Stack decision
 
@@ -216,21 +216,21 @@ logical credential set.
 - No ssh password for normal accounts; Linux account auth is key-only.
 - Generated passwords are high-entropy because they protect open, unthrottled services.
 
-## Snikket / Bifrost integration (deployed; app automation later)
+## Snikket / Olla integration (deployed)
 
 - Snikket is containerized. Some ops require shelling into the Snikket docker container;
   that jank lives in **one place** (`xmpp/*` scripts) behind a typed operation, not
   scattered.
-- Bifrost (the LLM gateway: provider aggregation, model aliasing/renaming, per-user
-  virtual keys with budgets/limits and usage tracking) is deployed as a **core component
-  on the hub** by the initial-install bootstrap — `ensure-bifrost.sh`, dashboard/API at
-  `https://llm.<base>`, see `notes/initial-setup.md`. Model renaming enables transparent
-  model swaps. Usage/quota can only be enforced for traffic through the gateway — users
-  who bring their own providers pay for their own tokens, so Bifrost hooks (not hard
-  enforcement).
-- Later (app automation): at provisioning time the app issues a per-user virtual key
-  through the Bifrost management API and records it against the `accounts` row; the
-  Hermes-facing model alias is set at the gateway, never per agent.
+- Olla (the LLM gateway: endpoint aggregation, model aliases, per-user keys with
+  rate/concurrency/token limits and usage tracking) is deployed as a **core component
+  on the hub** by the initial-install bootstrap — `ensure-olla.sh`, dashboard at
+  `https://llm.<base>/internal/ui/`, see `notes/initial-setup.md` and
+  `notes/llm-gateway.md`. Model aliases enable transparent model swaps. Usage/quota can
+  only be enforced for traffic through the gateway — users who bring their own providers
+  pay for their own tokens, so the gateway hooks are (not hard) enforcement.
+- App automation (implemented): at provisioning time the app mints a per-user key,
+  stores only its sha256 on the `accounts` row, and converges the gateway's keys file;
+  the Hermes-facing model alias lives in the tracked gateway config, never per agent.
 
 ## Export / import
 
@@ -271,16 +271,16 @@ behind the transport seam later. Reads a gitignored `group.conf` inventory (temp
 - `ensure-nginx.sh` — makes nginx own 80/443 on the public gateway: deletes the legacy
   wg `DNAT` of :80/:443 → `10.0.1.2` (live iptables **and** stripped from `wg0.conf`
   PostUp/PostDown so it cannot return), installs nginx/certbot, writes the Snikket vhost
-  and, when `BIFROST_DOMAIN` is set, the Bifrost vhost (ACME webroot + streaming-safe
-  proxy; HTTPS once a certbot cert exists) (+ an `ssl_reject_handshake` default so
-  unknown HTTPS SNI is not served).
+  and, when `OLLA_DOMAIN` is set, the gateway vhost (ACME webroot, `/v1/*` mapped onto
+  `/olla/proxy/v1/*`, streaming-safe proxy; HTTPS once a certbot cert exists) (+ an
+  `ssl_reject_handshake` default so unknown HTTPS SNI is not served).
 - `ensure-snikket.sh` — Docker Snikket on host networking behind nginx, `SNIKKET_TWEAK_*`
   alt ports (5080/5443), converging `/etc/snikket/snikket.conf`.
-- `ensure-bifrost.sh` — Docker Bifrost LLM gateway pinned on `127.0.0.1:BIFROST_PORT`
-  behind nginx; converges `/etc/bifrost` (env file with a generated encryption key +
-  one-time dashboard admin password, and a `config.json` that seeds admin auth and
-  requires a virtual key on inference). Providers/virtual keys are operator-configured
-  in the dashboard afterwards (upstream keys are secrets and never in the repo).
+- `ensure-olla.sh` — the Olla LLM gateway (github.com/NatTuck/olla) from a pinned
+  release, on `127.0.0.1:OLLA_PORT` behind nginx; converges `/etc/olla` (binary +
+  endpoint profiles, a system user, the session secret, a one-time dashboard password
+  hash, the upstream bearer token, the app's own key, and the tracked `config.yaml`).
+  Tenant keys are minted by the app; upstream tokens are secrets and never in the repo.
 
 **Snikket TLS model (single ACME owner):** Snikket's cert-manager obtains/owns the
 certificates for `chat./groups.chat./share.chat.<base>` (its HTTP-01 is proxied through
@@ -303,18 +303,19 @@ to the remote step. The run is recorded as an audit `jobs`/`job_steps` row (stat
 log; secrets never logged).
 
 - Hermes (github.com/NousResearch/hermes-agent, per-user `~/.hermes`) runs as a **user
-  systemd unit** (`hermes-gateway`, linger enabled) and talks to the LLM through the Bifrost
+  systemd unit** (`hermes-gateway`, linger enabled) and talks to the LLM through the Olla
   gateway: `model.provider custom` + `https://<llm>/v1`, default model, and a **per-user
-  virtual key** issued app-side at provisioning (`server/bifrost.ts`; only the key id is
-  stored on `accounts.bifrost_vk_id`, never the secret). The XMPP plugin logs the agent in as
+  key** issued app-side at provisioning (`server/llm.ts`; only its sha256 is stored on
+  `accounts.llm_key_hash`, never the token). The XMPP plugin logs the agent in as
   `<user>-agent@<domain>` and allows only the tenant's own account — tenants message their
   agent from the Snikket account they were provisioned.
-- Lifecycle: re-provision/enable rotate the shared password **and** issue a fresh key
-  (deactivating the old). Reset-password rotates only the tenant web/XMPP credential (the
-  agent's key/account are untouched). Disable randomizes the tenant XMPP password, deactivates
-  the agent's key, and stops the gateway.
+- Lifecycle: re-provision/enable rotate the shared password **and** stage a fresh key
+  (promoted to the stable entry only after the run succeeds, so a failure leaves the old
+  key working). Reset-password rotates only the tenant web/XMPP credential (the agent's
+  key/account are untouched). Disable randomizes the tenant XMPP password, revokes the
+  agent's key, and stops the gateway.
 - Tables: `hosts` (seeded from `server/inventory.ts`, env-overridable), `accounts`
-  (user↔host link + status + `bifrost_vk_id`), `jobs` + `job_steps`.
+  (user↔host link + status + `llm_key_id`/`llm_key_hash`), `jobs` + `job_steps`.
 
 - Tables: `hosts` (seeded from `server/inventory.ts`, env-overridable), `accounts`
   (user↔host link + status), `jobs` + `job_steps`.
@@ -351,7 +352,7 @@ Delivery order:
 
 ### Explicitly out of scope for M1
 
-Hermes install & snapshot/restore, WebUI + nginx `auth_request`, Snikket, Bifrost hooks,
+Hermes install & snapshot/restore, WebUI + nginx `auth_request`, Snikket, Olla hooks,
 password generation/setting, password self-service, auto reconcile (schema reserved),
 multi-server bootstrap.
 

@@ -86,8 +86,8 @@ export default function Account() {
   );
 }
 
-// Default provider/model picker. The model id is a Bifrost `provider/name`
-// value; applying it rewrites the agent's model.default and restarts its
+// Default model picker. The model id is a gateway model id (or the instance's
+// default alias); applying it rewrites the agent's model.default and restarts
 // gateway + WebUI, so it can take a few seconds.
 function ModelCard() {
   const info = useModelStore((s) => s.info);

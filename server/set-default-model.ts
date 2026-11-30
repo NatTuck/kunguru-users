@@ -9,7 +9,9 @@ import { applyUserModel } from "./provision";
 //
 // MODEL is required: a manual run does NOT inherit the app's systemd
 // HERMES_MODEL, so relying on it would silently fall back to the code default
-// (server/bifrost.ts) instead of the instance's real default.
+// (server/llm.ts) instead of the instance's real default. The gateway's own
+// default alias lives in the tracked Olla config (olla/<instance>/), applied
+// with scripts/olla/apply-config.sh.
 
 const db = getDb();
 const model = (process.env.MODEL ?? "").trim();

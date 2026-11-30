@@ -7,7 +7,7 @@ Drives the scripts under `scripts/bootstrap/` (see also `notes/expanded-design.m
 
 ## Group model
 
-- One **hub** machine (the public gateway; runs WireGuard hub + nginx + Snikket + Bifrost).
+- One **hub** machine (the public gateway; runs WireGuard hub + nginx + Snikket + Olla).
 - One or more **lanpeer** machines reachable from the hub over an existing WG peer LAN
   (no local WireGuard) — e.g. `goose` at `10.0.1.2` behind a peer gateway.
 - Future direct spokes (`role=peer`) dial the hub with their own WireGuard interface.
@@ -47,8 +47,10 @@ Fill at minimum:
 | `WG_IFACE/HUB_IP/SUBNET/PORT` | existing hub interface facts (adopted, never rebuilt) |
 | `SNIKKET_HOST/DOMAIN/ADMIN_EMAIL` | Snikket host, primary domain, admin email (**email required**) |
 | `SNIKKET_TWEAK_*_PORT` | Snikket web ports behind nginx (5080/5443) |
-| `BIFROST_HOST/DOMAIN/PORT` | Bifrost gateway host, public HTTPS name (e.g. `llm.ironbeard.com`), local port behind nginx |
-| `BIFROST_CORS_ORIGINS` | whitespace-separated CORS origins allowed by the gateway (file-owned; see §4) |
+| `OLLA_HOST/DOMAIN/PORT` | gateway host, public HTTPS name (e.g. `llm.kunguru.net`), local port behind nginx |
+| `OLLA_VERSION` | gateway release tag to install (github.com/NatTuck/olla) |
+| `OLLA_CONFIG_TEMPLATE` | tracked config template to render (e.g. `olla/kunguru.net/config.yaml.tmpl`) |
+| `OLLA_UPSTREAM_NAME/URL/TOKEN` | the pool the gateway proxies to; the token is a secret (untracked `group.conf`) |
 | `HOST_ROLES`, `HOST_SSH`, `HOST_PEER_IP` | per-host role (`hub`/`lanpeer`/`peer`), ssh address, hub-facing IP |
 
 ## 2. Inspect before touching
@@ -74,9 +76,9 @@ Run each step or the whole thing — every step is idempotent and safe to re-run
 # (c) stand up Snikket (installs/starts docker, pulls images, converges /etc/snikket)
 ./scripts/bootstrap/bootstrap.sh --apply --only snikket
 
-# (d) stand up the Bifrost LLM gateway (docker container + /etc/bifrost config;
-#     prints the one-time dashboard admin credentials -- record them)
-./scripts/bootstrap/bootstrap.sh --apply --only bifrost
+# (d) stand up the Olla LLM gateway (binary + /etc/olla config/keys/secrets;
+#     prints the one-time dashboard password and OLLA_APP_KEY -- record them)
+./scripts/bootstrap/bootstrap.sh --apply --only olla
 
 # MANUAL: free host :80/:443 on the hub.
 # The scripts never manage other services' containers. If anything else binds
@@ -89,71 +91,59 @@ Run each step or the whole thing — every step is idempotent and safe to re-run
 
 Full idempotent pass (no cert waiting): `./scripts/bootstrap/bootstrap.sh --apply`.
 
-## 4. Bifrost (LLM gateway)
+## 4. Olla (LLM gateway)
 
-`ensure-bifrost.sh` stands up the LLM chokepoint (https://docs.getbifrost.ai/) in
-Docker next to Snikket on the hub. It is the single OpenAI-compatible endpoint
-(`https://<BIFROST_DOMAIN>/v1`) that hosted Hermes agents will point at: virtual
-keys issued per user provide model/provider allow-lists, budgets, rate limits,
-and usage tracking, and model aliases enable transparent model swaps.
+`ensure-olla.sh` stands up the LLM chokepoint (github.com/NatTuck/olla) on the
+hub. It is the single OpenAI-compatible endpoint (`https://<OLLA_DOMAIN>/v1`)
+that hosted Hermes agents point at: per-tenant keys (minted by the app) carry
+model/provider allow-lists, rate/concurrency limits, and daily token quotas, and
+usage is logged per key. Model aliases (`model_aliases`) enable transparent
+model swaps.
 
-Bootstrap only converges the gateway itself. It generates a one-time dashboard
-admin username/password, prints it to the operator console, and keeps it on the
-host at `/etc/bifrost/env` (0600). Dashboard/admin-API auth is on from first
-boot and keyless `/v1/*` inference is rejected (`enforce_auth_on_inference`).
-Providers and virtual keys are **not** seeded by scripts (upstream API keys are
-secrets); the operator adds them in the dashboard.
+Bootstrap converges the gateway and its host-owned secrets:
 
-> **The `client` config section is file-owned.** `config.json` (written by the
-> bifrost step from `group.conf`) declares `enforce_auth_on_inference` and
-> `allowed_origins` (`BIFROST_CORS_ORIGINS`). Bifrost re-applies that section on
-> every startup, so **UI edits to client-section fields (CORS origins, allowed
-> headers, body size, ...) silently revert on restart.** Providers, virtual keys,
-> budgets, and routing are separate DB sections and survive restarts fine. To
-> change a client-section field durably: edit `BIFROST_CORS_ORIGINS` in
-> `group.conf` (or `/etc/bifrost/config.json` directly) and re-run the bifrost
-> step, which restarts the container when the file changes.
+- `/etc/olla/config.yaml` — the instance's tracked template, rendered with the
+  dashboard password hash (0640 root:olla);
+- `/etc/olla/keys.yaml` — operator entries (the app's `kunguru-app` key) plus the
+  app-managed tenant entries (0600 olla);
+- `/etc/olla/dashboard-hash`, `/etc/olla/session-secret`, `/etc/olla/app-key`,
+  `/etc/olla/raven-token` (the upstream bearer token) — 0600;
+- `olla.service` (User=olla, loopback bind).
 
-1. Point DNS: add `BIFROST_DOMAIN` -> `$PUBLIC_IP`.
+It prints two one-time values: the dashboard password and `OLLA_APP_KEY`. Copy
+`OLLA_APP_KEY` into the app's env file; the dashboard password itself is never
+stored (only its hash).
+
+1. Point DNS: add `OLLA_DOMAIN` -> `$PUBLIC_IP`.
 2. Run the step (idempotent, safe to re-run):
-   `./scripts/bootstrap/bootstrap.sh --apply --only bifrost`
-   Record the printed admin password. (Reset later by editing `/etc/bifrost/env`
-   and restarting the container; the file-backed entities then re-seed.)
-3. Issue a Let's Encrypt cert. certbot owns non-Snikket names; the bifrost nginx
-   vhost answers ACME from `/var/www/certbot`:
-   `ssh kunguru@<hub> "sudo certbot certonly --webroot -w /var/www/certbot -d <BIFROST_DOMAIN> --agree-tos -m <email> -n"`
+   `./scripts/bootstrap/bootstrap.sh --apply --only olla`
+   Record the printed dashboard password and `OLLA_APP_KEY`.
+3. Issue a Let's Encrypt cert. certbot owns the gateway name; the vhost answers
+   ACME from `/var/www/certbot`:
+   `ssh kunguru@<hub> "sudo certbot certonly --webroot -w /var/www/certbot -d <OLLA_DOMAIN> --agree-tos -m <email> -n"`
    then converge nginx to the HTTPS vhost:
    `./scripts/bootstrap/bootstrap.sh --apply --only nginx`
-4. Configure providers + keys in the dashboard at `https://<BIFROST_DOMAIN>`:
-   - **Providers**: add an upstream (start with a cloud provider you already use;
-     self-hosted vLLM / OpenAI-compatible / Anthropic-protocol endpoints can be
-     added later). Upstream API keys live only inside Bifrost.
-   - **Virtual Keys**: create the first key with model/provider restrictions and
-     a budget. Requests authenticate OpenAI-style
-     (`Authorization: Bearer sk-bf-*`) or via `x-bf-vk`.
-   - **Aliases**: map a stable Hermes-facing model name onto whichever upstream
-     model you want, so swaps need no agent-side change. Two flavors:
-     - **Static alias** — attached to a provider key, so the app-facing id stays
-       `provider/alias` (e.g. `kimi/default`).
-     - **Provider-independent alias** — a **global routing rule** whose name is
-       the literal id agents send (e.g. `default-model`); it can be repointed at
-       any provider/model without touching agents. Because it isn't a provider
-       model it does NOT appear in `/v1/models` (the admin catalog); the app
-       surfaces the configured `HERMES_MODEL` in the model picker explicitly
-       (`server/routes.ts`).
-   - **Tracked gateway config** (per AGENTS.md): the secret-free desired state
-     lives at `bifrost/<instance>/routing-rules.json` and is converged by
-     `scripts/bifrost/apply-routing-rules.sh --ssh kunguru@<gateway>`. It reads
-     admin credentials from `/etc/bifrost/env` on the gateway over ssh and is
-     idempotent (matched by rule name+scope). Example: kunguru.net's global
-     `default-model` → `raven/vllm/realderpz/Swift-1.5-Qwen3.8-27B-FP8`.
-     Set a tenant-facing default by pointing `HERMES_MODEL` at the alias.
+4. Set the upstream + aliases in the tracked config:
+   - `discovery.static.endpoints` lists the pool the gateway proxies to (e.g.
+     `https://raven.ferrus.net`, type `openai-compatible`, bearer token read from
+     `/etc/olla/raven-token`). Upstream credentials never live in the repo.
+   - `model_aliases.default-model` is the provider-independent name agents send;
+     repoint it to change the cluster default without touching agents. Because it
+     is not an endpoint model it does NOT appear in the model catalogue, so the
+     app surfaces `HERMES_MODEL` in the model picker explicitly
+     (`server/routes.ts`).
+   - Apply or check the tracked config:
+     `scripts/olla/apply-config.sh --ssh kunguru@<gateway> --instance <name> [--check]`
+5. Tenant keys are minted by the app at provisioning (`server/llm.ts`) and
+   converged into `keys.yaml` by `scripts/llm/ensure-keys.sh`, which preserves
+   operator entries. `pnpm llm-cleanup-keys` reports/repairs drift; a one-time
+   `pnpm llm-backfill` adopts keys that predate the app.
 
 Smoke test:
 
 ```sh
-curl -sS https://<BIFROST_DOMAIN>/health
-curl -sS https://<BIFROST_DOMAIN>/v1/models -H "Authorization: Bearer <sk-bf-...>"
+curl -sS -o /dev/null -w '%{http_code}\n' https://<OLLA_DOMAIN>/olla/health   # 401 without a key
+curl -sS https://<OLLA_DOMAIN>/v1/models -H "Authorization: Bearer <key>"      # 200
 ```
 
 ## 5. Certificates
@@ -181,7 +171,7 @@ When the live cert exists, converge nginx to the HTTPS vhost (idempotent):
 curl -sI  https://chat.ironbeard.com/          # 301/302 from nginx -> Snikket portal
 echo | openssl s_client -servername chat.ironbeard.com -connect chat.ironbeard.com:443 \
   | openssl x509 -noout -subject -dates        # CN=chat.ironbeard.com
-curl -sS https://llm.ironbeard.com/health      # Bifrost gateway health (200)
+curl -sS -o /dev/null -w '%{http_code}\n' https://llm.kunguru.net/olla/health  # 401 = up + auth on
 ./scripts/bootstrap/bootstrap.sh --check
 ```
 
@@ -200,7 +190,7 @@ For a small instance, all roles run on one machine (see `notes/topology.md` §2.
 for the model and the trust caveat). Differences from the group runbook:
 
 - `group.conf` has **one** host, with `HOST_ROLES` role `hub`; set
-  `SNIKKET_HOST` and `BIFROST_HOST` to that host. There are no peers, so
+  `SNIKKET_HOST` and `OLLA_HOST` to that host. There are no peers, so
   `HOST_PEER_IP` is unused.
 - The bootstrap skips the WireGuard steps automatically when the inventory has
   one host (or when `SKIP_WIREGUARD=1`); keep `WG_IFACE` set for the nginx step,
@@ -211,7 +201,7 @@ for the model and the trust caveat). Differences from the group runbook:
   `deploy/instances/single.example.json`).
 - Host operations run locally as the app user with passwordless `sudo`; no
   ssh-to-self or key setup is needed.
-- `users.<base>`, the wildcard certificate, and Snikket/Bifrost on loopback are
+- `users.<base>`, the wildcard certificate, and Snikket/Olla on loopback are
   identical to the group setup.
 
 ## Rollback / recovery notes
@@ -221,11 +211,11 @@ for the model and the trust caveat). Differences from the group runbook:
   (MASQUERADE/forwarding and peers are untouched). Restore the backup + re-add the
   `iptables -t nat -A PREROUTING ... --dport 80/443 ... DNAT` rules to undo the cutover.
 - Snikket is plain Docker under `/etc/snikket` (`docker compose up -d` / `down`).
-- Bifrost is a single container (`bifrost`) with config/SQLite under `/etc/bifrost`
-  and credentials in `/etc/bifrost/env`. Remove with `docker rm -f bifrost` +
-  `rm -rf /etc/bifrost`, drop the `bifrost-<name>` nginx site (or unset
-  `BIFROST_DOMAIN` and re-run the nginx step), and
-  `certbot delete --cert-name llm.ironbeard.com` if its cert should go too.
+- Olla is a systemd service (`olla.service`) with config/keys/profiles under
+  `/etc/olla` and usage under `/var/lib/olla`. Remove with
+  `systemctl disable --now olla`, `rm -rf /etc/olla /var/lib/olla`, drop the
+  `olla-<name>` nginx site (or unset `OLLA_DOMAIN` and re-run the nginx step),
+  and `certbot delete --cert-name <OLLA_DOMAIN>` if its cert should go too.
 - nginx config lives in `/etc/nginx/sites-available/snikket-<domain>`,
-  `bifrost-<name>` (when BIFROST_DOMAIN is set) and `kunguru-reject-https` (the
+  `olla-<name>` (when OLLA_DOMAIN is set) and `kunguru-reject-https` (the
   latter rejects unknown HTTPS SNI).
