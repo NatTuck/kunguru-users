@@ -5,7 +5,7 @@
 | Instance | Public host | User host | Status |
 | --- | --- | --- | --- |
 | kunguru.net | drongo.kunguru.net | swan (via celedyr) | active |
-| ironbeard.com | otter.ferrus.net | goose (via celedyr) | **inactive** — otter VPS is expiring; config kept at `deploy/instances/ironbeard.com.json.inactive` |
+| ironbeard.com | chipmunk.ironbeard.com | goose (via celedyr) |       |
 
 The active servers should be accessible via ssh by the given host name from the
 dev machine.
