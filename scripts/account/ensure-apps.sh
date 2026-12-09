@@ -11,8 +11,11 @@
 #   ~/.config/systemd/user/app.service, app-dev.service
 #
 # Each unit runs the convention start script `run` from its slot directory and
-# is enabled at boot. `ConditionPathIsExecutable` keeps a slot inactive (not
-# failed) until the account provides an executable `run`.
+# is enabled at boot. `ConditionFileIsExecutable` keeps a slot inactive (not
+# failed) until the account provides an executable `run`. Because conditions are
+# not re-evaluated on a Restart= attempt, the units also carry a start limit: an
+# empty or broken slot ends up `failed` after 5 attempts in a minute instead of
+# respawning every 3s forever.
 #
 # Env:
 #   USERNAME                    account name                          (required)
@@ -63,7 +66,15 @@ unit_text() {
 Description=Kunguru app (${USERNAME}, ${slot})
 After=network-online.target
 Wants=network-online.target
-ConditionPathIsExecutable=%h/.local/apps/${slot}/run
+# Restart=always below, so a missing or broken run script must not loop
+# forever: conditions (ConditionFileIsExecutable) are only evaluated for a
+# start, not for a Restart= attempt, so a slot that enters the loop never
+# leaves it. After this many failures in the interval the unit lands in the
+# failed state (visible in the UI, resettable with a restart) instead of
+# spawning a process every 3s forever.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+ConditionFileIsExecutable=%h/.local/apps/${slot}/run
 
 [Service]
 Type=simple
