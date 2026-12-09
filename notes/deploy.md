@@ -377,6 +377,41 @@ tokens; repeat runs are idempotent (vk ids, token-file mtimes, and gateway/WebUI
 start times unchanged). Hermes **version** upgrades remain the separate fleet
 agent-update (`POST /api/users/update`).
 
+### The XMPP adapter wedges, and the watchdog
+
+`hermes-xmpp-watchdog.timer` (installed per tenant by `scripts/hermes/ensure.sh`,
+every 5 min) restarts `hermes-gateway` when its XMPP adapter is stuck. Two
+distinct failure modes, both of which only a fresh process recovers from:
+
+| Mode | What you see |
+|---|---|
+| **reconnect loop** | `xmpp_connect_timeout` / `xmpp_connection_lost` / `IqTimeout:.*<bind>` in the gateway log every ~10 s. The adapter authenticates but never completes resource binding. |
+| **dead transport** | the adapter logs `✓ xmpp connected` and then nothing at all. The unit is active and the process holds **no** established socket to the XMPP endpoint, while the server still lists the agent's (stale) session as online. Messages are delivered into a session nothing is reading. |
+
+The watchdog counts mode 1 from `~/.hermes/logs/gateway.log` and detects mode 2
+with `ss -tnp state established` against the gateway's `MainPID`. It must **not**
+use `journalctl --user`: a tenant is not in `systemd-journal`, so that returns
+nothing and the check silently never fires (the original bug — the Dec 2026
+outage produced 600+ timeouts and the watchdog computed zero).
+
+Check a tenant by hand:
+
+```sh
+# what the watchdog would do (silent = healthy)
+sudo -u <user> env XDG_RUNTIME_DIR=/run/user/$(id -u <user>) \
+  bash /home/<user>/.hermes/bin/hermes-xmpp-watchdog.sh
+
+# is the adapter actually delivering?
+grep -E 'inbound message: platform=xmpp|\[Xmpp\] Sending response' \
+  /home/<user>/.hermes/logs/gateway.log | tail -3
+```
+
+A gateway restart is safe for the tenant (their WebUI reconnects; nothing is
+lost) and is the fix for both modes. If a restart does **not** restore XMPP,
+suspect the *server*: check `ss -tln | grep ':5222\b'` on the gateway host — see
+`notes/snikket-install.md` (a missing IPv4 listener refuses every reconnect
+while established sessions keep working, which looks exactly like a client bug).
+
 ## Upgrading tenant agents (Hermes / XMPP plugin / WebUI)
 
 `scripts/hermes/ensure.sh` converges each tenant's Hermes install, and
