@@ -36,17 +36,33 @@ WG_NAT_IFACE=""
 # route the WG subnet (0).
 WG_PEER_DEFAULT_GATEWAY="0"
 
-# --- Snikket ---
-SNIKKET_HOST="otter.ferrus.net"
-# Primary Snikket domain. DNS must resolve this plus groups.<dom> and
-# share.<dom> to the public gateway (here: chat.ironbeard.com,
-# groups.chat.ironbeard.com, share.chat.ironbeard.com -> $PUBLIC_IP).
-SNIKKET_DOMAIN="chat.ironbeard.com"
+# --- Instance config (which messaging platforms run) ---
+# deploy/instances/<name>.json decides which platforms a deployment runs: a
+# `snikket` block present = Snikket/XMPP on (its bootstrap step and nginx
+# vhost run); a `fluxer` block present = Fluxer on; absent = disabled. Their
+# host/domain come from that JSON — do not set SNIKKET_HOST/SNIKKET_DOMAIN
+# here (they are ignored with a warning).
+INSTANCE="kunguru.net"
+
+# --- Snikket (operational knobs; enabled by the instance's snikket block) ---
 # REQUIRED for the snikket step; e.g. you@ironbeard.com
 SNIKKET_ADMIN_EMAIL=""
 # nginx on $PUBLIC_FQDN owns 80/443, so Snikket uses alternate web ports.
 SNIKKET_TWEAK_HTTP_PORT="5080"
 SNIKKET_TWEAK_HTTPS_PORT="5443"
+
+# --- Fluxer (operational knobs; enabled by the instance's fluxer block) ---
+# The instance JSON carries host + domain; these tune the instance itself.
+# Pinned image tag (github.com/fluxerapp/fluxer releases).
+FLUXER_VERSION="2026.1229.162338"
+# Public IP voice/video advertises (defaults to PUBLIC_IP when unset).
+# FLUXER_LIVEKIT_NODE_IP=""
+# Loopback port nginx proxies to (Fluxer's proxy-mode edge).
+FLUXER_PORT="8080"
+# Database backups inside the data volume (Fluxer also backs up before upgrades).
+FLUXER_BACKUP_SCHEDULE="daily"
+FLUXER_BACKUP_KEEP="7"
+FLUXER_BACKUP_HOUR="3"
 
 # --- Olla LLM gateway (runs on the hub, served by nginx as OLLA_DOMAIN) ---
 # OLLA_DOMAIN must resolve (plus its certbot cert) before the HTTPS vhost

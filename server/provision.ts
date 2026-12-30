@@ -274,14 +274,17 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
       const script = await readFile(join(SCRIPTS_DIR, s.def.scriptRel), "utf8");
       const env: Record<string, string> = { USERNAME: user.username };
       if (opts.action) env.HERMES_ACTION = opts.action;
-      if (s.def.name === "snikket-account" || s.def.name === "snikket-password") {
+      if (
+        XMPP_DOMAIN &&
+        (s.def.name === "snikket-account" || s.def.name === "snikket-password")
+      ) {
         env.SNIKKET_ACCOUNT_USERNAME = user.username;
         if (password) env.SNIKKET_ACCOUNT_PASSWORD = password;
         if (opts.forceTenantPassword || s.def.name === "snikket-password") {
           env.SNIKKET_ACCOUNT_FORCE = "1";
         }
       }
-      if (s.def.name === "snikket-agent-account") {
+      if (XMPP_DOMAIN && s.def.name === "snikket-agent-account") {
         env.SNIKKET_ACCOUNT_USERNAME = opts.agent?.username ?? agentUsername(user.username);
         env.SNIKKET_ACCOUNT_PASSWORD = opts.agent?.password ?? password ?? "";
         // The agent's XMPP identity is internal; always converge it to the
@@ -305,7 +308,7 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
         env.HERMES_REASONING_EFFORT = HERMES_REASONING_EFFORT;
         if (opts.update) env.HERMES_UPDATE = "1";
         if (opts.llm?.apiKey) env.HERMES_LLM_API_KEY = opts.llm.apiKey;
-        if (opts.agent) {
+        if (opts.agent && XMPP_DOMAIN) {
           env.XMPP_JID = `${opts.agent.username}@${XMPP_DOMAIN}`;
           env.XMPP_PASSWORD = opts.agent.password;
           env.XMPP_ALLOWED_USERS = (
@@ -413,12 +416,20 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
   return { jobId, status, failedStep };
 }
 
+// XMPP is an optional platform (a deployment may omit the `snikket` block). The
+// step defs are filtered to user-host steps when it is absent, so a Fluxer-only
+// (or platform-less) deployment can still provision.
+function platformSteps(defs: ProfileStepDef[]): ProfileStepDef[] {
+  if (XMPP_DOMAIN) return defs;
+  return defs.filter((d) => d.target === "user-host");
+}
+
 function stepsFor(
   db: ReturnType<typeof getDb>,
   profile: string,
   userHost: Host,
 ): StepRuntime[] {
-  return PROFILES[profile].map((def) => ({
+  return platformSteps(PROFILES[profile]).map((def) => ({
     def,
     host: def.target === "user-host" ? userHost : snikketHost(db),
   }));
@@ -1062,7 +1073,7 @@ async function runGroupAgent(
       accountId: account.id,
       username: group.username,
     });
-    const steps: StepRuntime[] = PROFILES[GROUP_HERMES_PROFILE].map((def) => ({
+    const steps: StepRuntime[] = platformSteps(PROFILES[GROUP_HERMES_PROFILE]).map((def) => ({
       def,
       host: def.target === "user-host" ? host : snikketHost(db),
     }));
@@ -1169,6 +1180,9 @@ export async function syncSnikketPassword(opts: {
   password: string;
   createdBy: number | null;
 }): Promise<ProvisionResult> {
+  // XMPP is an optional platform: with no snikket block there is nothing to
+  // push to, and a password change/reset is an app-only operation.
+  if (!XMPP_DOMAIN) return { jobId: 0, status: "succeeded" };
   const db = getDb();
   const host = snikketHost(db);
   const steps: StepRuntime[] = PROFILES[PASSWORD_SYNC_PROFILE].map((def) => ({

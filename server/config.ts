@@ -57,6 +57,15 @@ const REASONING_EFFORTS: readonly ReasoningEffort[] = [
 // "high".
 export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "low";
 
+// An optional messaging platform hosted on a host in `hosts`. Present = the
+// deployment runs that platform (and its provisioning steps); absent = it does
+// not. Both fields are required inside a block, and `host` must be the gateway
+// host: the platform's nginx vhost lives there.
+export interface PlatformConfig {
+  host: string;
+  domain: string;
+}
+
 export interface InstanceConfig {
   domain: string;
   cookieDomain: string;
@@ -65,10 +74,12 @@ export interface InstanceConfig {
   // Static-site label of the instance's documentation site (default "docs").
   docsSite: string;
   gatewayWgIp: string;
-  snikketHost: string;
   gatewayHost: string;
   sshUser: string;
-  xmppDomain: string;
+  // Snikket (XMPP) and Fluxer are optional: absent = disabled. The legacy flat
+  // keys `snikketHost`/`xmppDomain` are rejected (see validate).
+  snikket?: PlatformConfig;
+  fluxer?: PlatformConfig;
   llm: {
     // Olla's loopback admin/proxy origin on the gateway host.
     apiUrl: string;
@@ -160,9 +171,35 @@ function validate(raw: unknown, source: string): InstanceConfig {
     typeof r.docsSite === "string" && r.docsSite.trim()
       ? r.docsSite.trim()
       : "docs";
-  const snikketHost = str(r, "snikketHost", problems);
   const gatewayHost = str(r, "gatewayHost", problems);
-  const xmppDomain = str(r, "xmppDomain", problems);
+
+  // Optional platform blocks. The old flat Snikket keys are refused rather than
+  // silently ignored, so a half-migrated config cannot start with XMPP off.
+  if (r.snikketHost !== undefined || r.xmppDomain !== undefined) {
+    problems.push(
+      `the flat keys "snikketHost"/"xmppDomain" were replaced by a "snikket" block: ` +
+        `{ "host": "<gateway host>", "domain": "chat.<domain>" }`,
+    );
+  }
+  const platformBlock = (
+    key: "snikket" | "fluxer",
+  ): PlatformConfig | undefined => {
+    const rawBlock = r[key];
+    if (rawBlock === undefined) return undefined;
+    if (typeof rawBlock !== "object" || rawBlock === null || Array.isArray(rawBlock)) {
+      problems.push(`"${key}" must be an object with host and domain`);
+      return undefined;
+    }
+    const b = rawBlock as Record<string, unknown>;
+    const host = typeof b.host === "string" ? b.host.trim() : "";
+    const pdomain = typeof b.domain === "string" ? b.domain.trim() : "";
+    if (!host) problems.push(`"${key}.host" is required`);
+    if (!pdomain) problems.push(`"${key}.domain" is required`);
+    if (!host || !pdomain) return undefined;
+    return { host, domain: pdomain };
+  };
+  const snikket = platformBlock("snikket");
+  const fluxer = platformBlock("fluxer");
 
   // cookieDomain is optional; when absent it derives from domain (no literal).
   // Historical name: it is the login app's own host (`users.<domain>`), not the
@@ -272,8 +309,19 @@ function validate(raw: unknown, source: string): InstanceConfig {
   if (hosts.length > 0 && gatewayHost && !hosts.some((h) => h.name === gatewayHost)) {
     problems.push(`"gatewayHost" must name a host in "hosts" (got "${gatewayHost}")`);
   }
-  if (hosts.length > 0 && snikketHost && !hosts.some((h) => h.name === snikketHost)) {
-    problems.push(`"snikketHost" must name a host in "hosts" (got "${snikketHost}")`);
+  for (const [key, platform] of [
+    ["snikket", snikket],
+    ["fluxer", fluxer],
+  ] as const) {
+    if (!platform) continue;
+    if (hosts.length > 0 && !hosts.some((h) => h.name === platform.host)) {
+      problems.push(`"${key}.host" must name a host in "hosts" (got "${platform.host}")`);
+    } else if (gatewayHost && platform.host !== gatewayHost) {
+      problems.push(
+        `"${key}.host" must be the gateway host "${gatewayHost}" (got "${platform.host}"): ` +
+          `its nginx vhost lives there`,
+      );
+    }
   }
 
   const runtimeRaw = (r.runtime ?? {}) as Record<string, unknown>;
@@ -309,10 +357,10 @@ function validate(raw: unknown, source: string): InstanceConfig {
     sitesCert,
     docsSite,
     gatewayWgIp,
-    snikketHost,
     gatewayHost,
     sshUser,
-    xmppDomain,
+    ...(snikket ? { snikket } : {}),
+    ...(fluxer ? { fluxer } : {}),
     llm,
     hosts,
     runtime: { port, host, authSocket },

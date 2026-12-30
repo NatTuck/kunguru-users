@@ -4,22 +4,41 @@
   "acmeEmail": "nat@ferrus.net",
   "sitesCert": "kunguru-sites",
   "gatewayWgIp": "10.0.0.1",
-  "snikketHost": "otter.ferrus.net",
   "gatewayHost": "otter.ferrus.net",
+  "snikket": {
+    "host": "otter.ferrus.net",
+    "domain": "chat.ironbeard.com"
+  },
   "sshUser": "kunguru",
-  "xmppDomain": "chat.ironbeard.com",
   "llm": {
     "apiUrl": "http://127.0.0.1:40114",
     "baseUrl": "https://llm.ironbeard.com/v1",
-    "providers": ["*"],
+    "providers": [
+      "*"
+    ],
     "model": "default-model",
     "reasoningEffort": "low",
     "keysFile": "/etc/olla/keys.yaml",
-    "keyPolicy": { "maxConcurrent": 16, "requestsPerMinute": 600, "tokensPerDay": 0 }
+    "keyPolicy": {
+      "maxConcurrent": 16,
+      "requestsPerMinute": 600,
+      "tokensPerDay": 0
+    }
   },
   "hosts": [
-    { "name": "otter.ferrus.net", "role": "admin", "sshTarget": "localhost" },
-    { "name": "goose.ferrus.net", "role": "user-server", "sshTarget": "10.0.1.2" }
+    {
+      "name": "otter.ferrus.net",
+      "role": "admin",
+      "sshTarget": "localhost"
+    },
+    {
+      "name": "goose.ferrus.net",
+      "role": "user-server",
+      "sshTarget": "10.0.1.2"
+    }
   ],
-  "runtime": { "port": 3030, "host": "127.0.0.1" }
+  "runtime": {
+    "port": 3030,
+    "host": "127.0.0.1"
+  }
 }

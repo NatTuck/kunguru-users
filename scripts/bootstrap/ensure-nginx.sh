@@ -18,13 +18,14 @@
 # hostnames; nginx reuses those certs (no certbot for these names), so the two
 # ACME clients can never fight over HTTP-01. certbot owns the gateway name.
 #
-# Required env: SNIKKET_DOMAIN
+# Required env: (none — every platform is optional)
+#   SNIKKET_DOMAIN (optional; Snikket vhost only when non-empty)
 #   SNIKKET_TWEAK_HTTP_PORT (5080) SNIKKET_TWEAK_HTTPS_PORT (5443)
 #   WG_IFACE (for DNAT strip)      DNAT_TARGETS (default 10.0.1.2)
 #   SNIKKET_SERVER_CONTAINER (snikket)
 #   OLLA_DOMAIN (optional)  OLLA_PORT (40114)
-
-need SNIKKET_DOMAIN
+#   FLUXER_DOMAIN (optional; Fluxer vhost only when non-empty)
+#   FLUXER_PORT (8080)  FLUXER_CERT (kunguru-sites)
 
 # Session-cookie stripping map, shared with the app-rendered user-sites vhost.
 # Canonical copy: scripts/nginx/session-cookie-map.conf. This script is piped
@@ -112,8 +113,10 @@ PYEOF
 fi
 
 # ---------------------------------------------------------------------------
-# Snikket vhost
+# Snikket vhost (optional; only when SNIKKET_DOMAIN is set)
 # ---------------------------------------------------------------------------
+has_cert=0
+if [[ -n "${SNIKKET_DOMAIN:-}" ]]; then
 # Snikket cert-manager certs live in the snikket data volume on the host.
 cert_dir=""
 if cmd_exists docker && docker inspect "$container" >/dev/null 2>&1; then
@@ -124,7 +127,6 @@ fi
 site="snikket-${SNIKKET_DOMAIN%%.*}"
 vhost="/etc/nginx/sites-available/${site}"
 tmp="$(mktemp)"
-has_cert=0
 [[ -n "$cert_dir" && -f "$cert_dir/fullchain.pem" && -f "$cert_dir/privkey.pem" ]] && has_cert=1
 
 {
@@ -193,6 +195,9 @@ else
 fi
 rm -f "$tmp"
 [[ -e "/etc/nginx/sites-enabled/${site}" ]] || ln -s "$vhost" "/etc/nginx/sites-enabled/${site}"
+else
+  log "no SNIKKET_DOMAIN; skipping the Snikket vhost"
+fi
 
 # ---------------------------------------------------------------------------
 # Olla LLM gateway vhost (optional; present only when OLLA_DOMAIN is set)
@@ -300,6 +305,80 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
+# Fluxer vhost (optional; present only when FLUXER_DOMAIN is set)
+# ---------------------------------------------------------------------------
+# Fluxer runs in proxy mode on 127.0.0.1:${fluxer_port} (plain HTTP); nginx
+# terminates TLS with the shared wildcard cert and proxies everything,
+# including the gateway WebSocket. Requirements from the Fluxer operator docs:
+#   * pass WebSockets/paths/query strings unchanged
+#   * overwrite X-Forwarded-For with the peer address (never append)
+#   * accept bodies up to 512 MiB
+#   * keep idle connections open for an hour
+#   * add no Content-Security-Policy header (Fluxer sends its own)
+fluxer_domain="${FLUXER_DOMAIN:-}"
+fluxer_port="${FLUXER_PORT:-8080}"
+fluxer_cert="${FLUXER_CERT:-kunguru-sites}"
+if [[ -n "$fluxer_domain" ]]; then
+  # WebSocket upgrade map (idempotent; shared file under conf.d).
+  cat > /etc/nginx/conf.d/kunguru-fluxer-upgrade.conf <<'MAP'
+map $http_upgrade $fluxer_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+MAP
+  fsite="fluxer-${fluxer_domain%%.*}"
+  fvhost="/etc/nginx/sites-available/${fsite}"
+  tmp="$(mktemp)"
+  cat >"$tmp" <<EOF
+# Fluxer (${fluxer_domain}) behind nginx -- managed by kunguru bootstrap.
+# Fluxer runs in proxy mode on 127.0.0.1:${fluxer_port}; nginx terminates TLS.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${fluxer_domain};
+
+    location /.well-known/acme-challenge/ { root /var/www/certbot; }
+    location / { return 301 https://\$host\$request_uri; }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name ${fluxer_domain};
+
+    ssl_certificate     /etc/letsencrypt/live/${fluxer_cert}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${fluxer_cert}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location / {
+        proxy_pass http://127.0.0.1:${fluxer_port};
+        proxy_http_version 1.1;
+        proxy_set_header Host              \$host;
+        proxy_set_header Upgrade           \$http_upgrade;
+        proxy_set_header Connection        \$fluxer_connection_upgrade;
+        proxy_set_header X-Forwarded-For   \$remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        client_max_body_size 512m;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_request_buffering off;
+        proxy_buffering off;
+    }
+}
+EOF
+  if [[ -f "$fvhost" ]] && cmp -s "$fvhost" "$tmp"; then
+    log "nginx fluxer vhost unchanged"
+  else
+    install -m 0644 -o root -g root "$tmp" "$fvhost"
+    log "wrote nginx fluxer vhost: ${fvhost}"
+  fi
+  rm -f "$tmp"
+  [[ -e "/etc/nginx/sites-enabled/${fsite}" ]] || ln -s "$fvhost" "/etc/nginx/sites-enabled/${fsite}"
+else
+  log "no FLUXER_DOMAIN; skipping the Fluxer vhost"
+fi
+
+# ---------------------------------------------------------------------------
 # Unknown-HTTPS-host rejection (avoids exposing Snikket certs to random SNI).
 # ---------------------------------------------------------------------------
 reject_site="/etc/nginx/sites-available/kunguru-reject-https"
@@ -327,7 +406,9 @@ nginx -t
 systemctl reload nginx
 log "nginx reloaded"
 
-if (( has_cert )); then
+if [[ -z "${SNIKKET_DOMAIN:-}" ]]; then
+  log "ensure-nginx complete (no Snikket)"
+elif (( has_cert )); then
   log "ensure-nginx complete: HTTPS enabled for ${SNIKKET_DOMAIN} (+groups./share.)"
 else
   log "ensure-nginx complete: HTTP only (waiting on Snikket certs at ${cert_dir:-<unknown>}); rerun once they exist"

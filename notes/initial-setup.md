@@ -44,14 +44,20 @@ Fill at minimum:
 | `INIT_SSH_USER` | sudo-capable account used once to grant ssh access |
 | `CONTROLLER_SSH_KEY` | this controller's public key to authorize |
 | `PUBLIC_IP`, `PUBLIC_FQDN` | hub's public IP and hostname |
+| `INSTANCE` | which `deploy/instances/<name>.json` decides the platforms (default `kunguru.net`) |
 | `WG_IFACE/HUB_IP/SUBNET/PORT` | existing hub interface facts (adopted, never rebuilt) |
-| `SNIKKET_HOST/DOMAIN/ADMIN_EMAIL` | Snikket host, primary domain, admin email (**email required**) |
+| `SNIKKET_ADMIN_EMAIL` | Snikket admin email (**email required**; host + domain come from the instance JSON's `snikket` block) |
 | `SNIKKET_TWEAK_*_PORT` | Snikket web ports behind nginx (5080/5443) |
+| `FLUXER_VERSION`, `FLUXER_LIVEKIT_NODE_IP`, `FLUXER_BACKUP_*` | Fluxer operational knobs (host + domain come from the instance JSON's `fluxer` block; see `notes/fluxer.md`) |
 | `OLLA_HOST/DOMAIN/PORT` | gateway host, public HTTPS name (e.g. `llm.kunguru.net`), local port behind nginx |
 | `OLLA_VERSION` | gateway release tag to install (github.com/NatTuck/olla) |
 | `OLLA_CONFIG_TEMPLATE` | tracked config template to render (e.g. `olla/kunguru.net/config.yaml.tmpl`) |
 | `OLLA_UPSTREAM_NAME/URL/TOKEN` | the pool the gateway proxies to; the token is a secret (untracked `group.conf`) |
 | `HOST_ROLES`, `HOST_SSH`, `HOST_PEER_IP` | per-host role (`hub`/`lanpeer`/`peer`), ssh address, hub-facing IP |
+
+The `snikket` and `fluxer` **blocks** in the instance JSON decide whether those
+platforms are part of the deployment (absent = disabled, and bootstrap skips
+that step); see `deploy/instances/README.md` and `notes/fluxer.md`.
 
 ## 2. Inspect before touching
 
@@ -74,7 +80,13 @@ Run each step or the whole thing — every step is idempotent and safe to re-run
 ./scripts/bootstrap/bootstrap.sh --apply --only wireguard
 
 # (c) stand up Snikket (installs/starts docker, pulls images, converges /etc/snikket)
+#     only when the instance JSON has a `snikket` block
 ./scripts/bootstrap/bootstrap.sh --apply --only snikket
+
+# (c2) stand up Fluxer (full instance: voice/video, search, unfurl, web app,
+#      admin panel; proxy mode behind nginx; automated first-start setup)
+#      only when the instance JSON has a `fluxer` block -- see notes/fluxer.md
+./scripts/bootstrap/bootstrap.sh --apply --only fluxer
 
 # (d) stand up the Olla LLM gateway (binary + /etc/olla config/keys/secrets;
 #     prints the one-time dashboard password and OLLA_APP_KEY -- record them)
@@ -172,6 +184,7 @@ curl -sI  https://chat.ironbeard.com/          # 301/302 from nginx -> Snikket p
 echo | openssl s_client -servername chat.ironbeard.com -connect chat.ironbeard.com:443 \
   | openssl x509 -noout -subject -dates        # CN=chat.ironbeard.com
 curl -sS -o /dev/null -w '%{http_code}\n' https://llm.kunguru.net/olla/health  # 401 = up + auth on
+curl -s https://fluxer.kunguru.net/_health                                      # OK (when the instance has a fluxer block)
 ./scripts/bootstrap/bootstrap.sh --check
 ```
 
@@ -190,14 +203,16 @@ For a small instance, all roles run on one machine (see `notes/topology.md` §2.
 for the model and the trust caveat). Differences from the group runbook:
 
 - `group.conf` has **one** host, with `HOST_ROLES` role `hub`; set
-  `SNIKKET_HOST` and `OLLA_HOST` to that host. There are no peers, so
+  `SNIKKET_ADMIN_EMAIL` and `OLLA_HOST` for that host, and point the instance
+  JSON's `snikket`/`fluxer` blocks' `host` at it. There are no peers, so
   `HOST_PEER_IP` is unused.
 - The bootstrap skips the WireGuard steps automatically when the inventory has
   one host (or when `SKIP_WIREGUARD=1`); keep `WG_IFACE` set for the nginx step,
   the other `WG_*` variables are unused. `--only wireguard` still runs them
   explicitly if a tunnel is wanted.
 - The instance JSON has one host with `sshTarget: "localhost"`, and
-  `gatewayHost`/`snikketHost` both name it; `gatewayWgIp` may be empty (see
+  `gatewayHost` plus each platform block's `host` (e.g. `snikket.host`) name it;
+  `gatewayWgIp` may be empty (see
   `deploy/instances/single.example.json`).
 - Host operations run locally as the app user with passwordless `sudo`; no
   ssh-to-self or key setup is needed.

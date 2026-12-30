@@ -35,8 +35,13 @@ export const HERMES_MODEL = config.llm.model;
 // default model's backend rejects is a 400 the gateway does not fail over; see
 // the field comment in server/config.ts.
 export const HERMES_REASONING_EFFORT = config.llm.reasoningEffort;
-// XMPP domain agents bridge into (their Snikket account lives on this domain).
-export const XMPP_DOMAIN = config.xmppDomain;
+// XMPP domain agents bridge into (their Snikket account lives on this domain),
+// or "" when the deployment has no XMPP platform.
+export const XMPP_DOMAIN = config.snikket?.domain ?? "";
+
+// Fluxer instance domain (e.g. fluxer.<base>), or "" when the deployment has no
+// Fluxer platform.
+export const FLUXER_DOMAIN = config.fluxer?.domain ?? "";
 
 const KEYS_FILE = config.llm.keysFile;
 const KEY_POLICY = config.llm.keyPolicy;

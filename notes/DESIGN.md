@@ -5,9 +5,12 @@ We're hosting individualized AI agents for people. Specifically, each user gets:
 - A Hermes Agent instance running on that account.
   - https://hermes-agent.nousresearch.com/
 - A xmpp account through a Snikket server.
+- A Fluxer account on a self-hosted Fluxer instance (a second messaging
+  platform, in parallel with XMPP).
 - Standard ways to interact with Hermes:
   - Hermes WebUI - https://github.com/nesquena/hermes-webui
   - Hermes XMPP Plugin - https://github.com/fastfinge/hermes-xmpp-plugin
+  - Hermes Fluxer Plugin - https://github.com/elkimek/hermes-fluxer-plugin
   - Ntfy through ntfy.sh with a random topic
 
 We need to build an app that manages our user accounts and can setup,

@@ -16,8 +16,12 @@ export const SSH_USER = config.sshUser;
 export const SCRIPTS_DIR =
   process.env.KUNGURU_SCRIPTS_DIR ?? join(REPO_ROOT, "scripts");
 
-// Host name that runs Snikket (target for the snikket profile step).
-export const SNIKKET_HOST_NAME = config.snikketHost;
+// Host name that runs Snikket (target for the snikket profile step), or "" when
+// the deployment has no XMPP platform (no `snikket` block in the instance JSON).
+export const SNIKKET_HOST_NAME = config.snikket?.host ?? "";
+
+// Host name that runs Fluxer, or "" when the deployment has no Fluxer.
+export const FLUXER_HOST_NAME = config.fluxer?.host ?? "";
 
 // Static-site label of the instance documentation (e.g. docs.<base>).
 export const DOCS_SITE_LABEL = config.docsSite;

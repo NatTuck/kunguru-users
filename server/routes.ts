@@ -100,6 +100,7 @@ import { reconcileSites } from "./nginx";
 import { refreshModelsAndRestartWebuis } from "./models";
 import { BASE_DOMAIN } from "./inventory";
 import {
+  FLUXER_DOMAIN,
   HERMES_MODEL,
   listCatalogModels,
   LLM_PROVIDERS,
@@ -424,6 +425,7 @@ api.get("/config", (_req, res) => {
   res.json({
     baseDomain: BASE_DOMAIN,
     xmppDomain: XMPP_DOMAIN,
+    fluxerDomain: FLUXER_DOMAIN,
   });
 });
 

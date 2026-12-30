@@ -4,9 +4,16 @@
 # Converges the infrastructure that precedes user provisioning:
 #   * passwordless ssh access for the controller (ssh-access)
 #   * WireGuard hub adopt/verify (wireguard)
-#   * Snikket containers on the gateway (snikket)
+#   * Snikket containers on the gateway (snikket)   [if the instance has a snikket block]
+#   * Fluxer on the gateway (fluxer)                [if the instance has a fluxer block]
 #   * the Olla LLM gateway on the gateway (olla)
-#   * nginx owning 80/443 + Snikket/Olla reverse proxies (nginx)
+#   * nginx owning 80/443 + Snikket/Fluxer/Olla reverse proxies (nginx)
+#
+# Which messaging platforms a deployment runs is decided by its instance
+# config (deploy/instances/<name>.json): a `snikket` / `fluxer` block present =
+# enabled (and its bootstrap step + nginx vhost run); absent = disabled.
+# group.conf carries the controller inventory and operational knobs; the
+# instance is selected by INSTANCE=<name> in group.conf or --instance <name>.
 #
 # Run it from ANY machine that can reach the group over ssh (it does not need
 # to be the host the web app runs on):
@@ -15,6 +22,7 @@
 #   ./scripts/bootstrap/bootstrap.sh --check
 #   ./scripts/bootstrap/bootstrap.sh --apply
 #   ./scripts/bootstrap/bootstrap.sh --apply --only wireguard
+#   ./scripts/bootstrap/bootstrap.sh --apply --only fluxer --instance kunguru.net
 #
 # Every step is idempotent and safe to re-run.
 
@@ -27,13 +35,15 @@ CONF="${DIR}/group.conf"
 MODE="--check"
 ONLY=""
 WAIT_CERTS=0
+INSTANCE_ARG=""
 while (($#)); do
   case "$1" in
     --check) MODE="--check"; shift ;;
     --apply) MODE="--apply"; shift ;;
     --only) ONLY="${2:?--only requires a step name}"; shift 2 ;;
+    --instance) INSTANCE_ARG="${2:?--instance requires a name}"; shift 2 ;;
     --wait-certs) WAIT_CERTS=1; shift ;;
-    *) echo "usage: bootstrap.sh [--check|--apply] [--only step] [--wait-certs]" >&2; exit 1 ;;
+    *) echo "usage: bootstrap.sh [--check|--apply] [--only step] [--instance name] [--wait-certs]" >&2; exit 1 ;;
   esac
 done
 
@@ -48,6 +58,50 @@ need() { [[ -n "${!1:-}" ]] || { echo "group.conf: missing $1" >&2; exit 1; }; }
 need BOOTSTRAP_SSH_USER
 need PUBLIC_IP
 need PUBLIC_FQDN
+
+# --- Instance config (platforms + domains) ---------------------------------
+# deploy/instances/<name>.json decides which messaging platforms this
+# deployment runs: a `snikket` / `fluxer` block present = enabled; absent =
+# disabled. The name comes from --instance or INSTANCE= in group.conf.
+INSTANCE="${INSTANCE_ARG:-${INSTANCE:-kunguru.net}}"
+REPO_ROOT="$(cd "$DIR/../.." && pwd)"
+INSTANCE_JSON="${REPO_ROOT}/deploy/instances/${INSTANCE}.json"
+[[ -f "$INSTANCE_JSON" ]] || { echo "instance config not found: $INSTANCE_JSON" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 is required to read ${INSTANCE_JSON}" >&2; exit 1; }
+
+# Stale group.conf Snikket identity (if any) is ignored: it lives in the
+# instance JSON now. Warn rather than silently accept a divergence.
+if [[ -n "${SNIKKET_HOST:-}" || -n "${SNIKKET_DOMAIN:-}" ]]; then
+  echo "note: SNIKKET_HOST/SNIKKET_DOMAIN in group.conf are ignored; they come from ${INSTANCE_JSON}" >&2
+  unset SNIKKET_HOST SNIKKET_DOMAIN
+fi
+
+# Parse the instance JSON into shell assignments (evaluated below). Empty
+# values = platform absent. Exits non-zero on invalid JSON.
+inst_vars="$(python3 - "$INSTANCE_JSON" <<'PY'
+import json, shlex, sys
+d = json.load(open(sys.argv[1]))
+def block(key):
+    b = d.get(key)
+    if not isinstance(b, dict):
+        return "", ""
+    return str(b.get("host") or "").strip(), str(b.get("domain") or "").strip()
+sh, sd = block("snikket")
+fh, fd = block("fluxer")
+out = {
+    "SITES_CERT": str(d.get("sitesCert") or "").strip(),
+    "SNIKKET_HOST": sh, "SNIKKET_DOMAIN": sd,
+    "FLUXER_HOST": fh, "FLUXER_DOMAIN": fd,
+}
+for k, v in out.items():
+    print(f"{k}={shlex.quote(v)}")
+PY
+)" || { echo "could not parse ${INSTANCE_JSON}" >&2; exit 1; }
+eval "$inst_vars"
+
+# Snikket/Fluxer enabled iff their block is present (host + domain non-empty).
+SNIKKET_ENABLED=0; [[ -n "$SNIKKET_HOST" && -n "$SNIKKET_DOMAIN" ]] && SNIKKET_ENABLED=1
+FLUXER_ENABLED=0;  [[ -n "$FLUXER_HOST"  && -n "$FLUXER_DOMAIN"  ]] && FLUXER_ENABLED=1
 
 declare -A SSH_BY_HOST=()
 for h in "${!HOST_ROLES[@]}"; do SSH_BY_HOST[$h]="${HOST_SSH[$h]:-$h}"; done
@@ -85,6 +139,7 @@ echo "  wg:    $(ip -brief addr show 2>/dev/null | grep -q wg && echo up || echo
 echo "  docker:$(command -v docker >/dev/null && docker --version || echo none)"
 echo "  nginx: $(command -v nginx >/dev/null && nginx -v 2>&1 || echo none)"
   echo "  snikket:$(docker inspect snikket >/dev/null 2>&1 && echo containers-present || (test -d /etc/snikket && echo config-only || echo none))"
+  echo "  fluxer: $(docker inspect fluxer >/dev/null 2>&1 && echo container-present || (test -f /opt/fluxer/compose.yaml && echo config-only || echo none))  health=$(curl -fsS -m 3 http://127.0.0.1:8080/_health 2>/dev/null || echo down)"
   echo "  olla:  $(systemctl is-active olla 2>/dev/null || echo none)"'
   ssh -o BatchMode=yes -o ConnectTimeout=10 "${user}@${rhost}" 'sudo -n bash -s' <<<"$stmt"
 }
@@ -171,13 +226,41 @@ apply_step_wireguard_peers() {
 }
 
 apply_step_snikket() {
-  need SNIKKET_DOMAIN
+  if (( ! SNIKKET_ENABLED )); then
+    echo "== snikket: disabled in instance '${INSTANCE}' (no snikket block) =="
+    return 0
+  fi
   need SNIKKET_ADMIN_EMAIL
   step "snikket (${SNIKKET_HOST})"
   run_remote "$BOOTSTRAP_SSH_USER" "${SSH_BY_HOST[$SNIKKET_HOST]}" ensure-snikket.sh \
     SNIKKET_DOMAIN="$SNIKKET_DOMAIN" SNIKKET_ADMIN_EMAIL="$SNIKKET_ADMIN_EMAIL" \
     SNIKKET_TWEAK_HTTP_PORT="${SNIKKET_TWEAK_HTTP_PORT:-5080}" \
     SNIKKET_TWEAK_HTTPS_PORT="${SNIKKET_TWEAK_HTTPS_PORT:-5443}"
+}
+
+# apply_step_fluxer: converge a full Fluxer instance on FLUXER_HOST from the
+# tracked, secret-free templates in fluxer/<instance>/.
+apply_step_fluxer() {
+  if (( ! FLUXER_ENABLED )); then
+    echo "== fluxer: disabled in instance '${INSTANCE}' (no fluxer block) =="
+    return 0
+  fi
+  local tpl_dir="${FLUXER_TEMPLATE_DIR:-fluxer/${INSTANCE}}"
+  local compose_tpl="${REPO_ROOT}/${tpl_dir}/compose.yaml.tmpl"
+  local env_tpl="${REPO_ROOT}/${tpl_dir}/fluxer.env.tmpl"
+  [[ -f "$compose_tpl" ]] || { echo "missing Fluxer compose template: $compose_tpl" >&2; exit 1; }
+  [[ -f "$env_tpl" ]] || { echo "missing Fluxer env template: $env_tpl" >&2; exit 1; }
+  step "fluxer (${FLUXER_HOST})"
+  run_remote "$BOOTSTRAP_SSH_USER" "${SSH_BY_HOST[$FLUXER_HOST]}" ensure-fluxer.sh \
+    FLUXER_DOMAIN="$FLUXER_DOMAIN" \
+    FLUXER_PORT="${FLUXER_PORT:-8080}" \
+    FLUXER_VERSION="${FLUXER_VERSION:-2026.1229.162338}" \
+    FLUXER_LIVEKIT_NODE_IP="${FLUXER_LIVEKIT_NODE_IP:-$PUBLIC_IP}" \
+    FLUXER_BACKUP_SCHEDULE="${FLUXER_BACKUP_SCHEDULE:-daily}" \
+    FLUXER_BACKUP_KEEP="${FLUXER_BACKUP_KEEP:-7}" \
+    FLUXER_BACKUP_HOUR="${FLUXER_BACKUP_HOUR:-3}" \
+    FLUXER_COMPOSE_TEMPLATE_B64="$(base64 < "$compose_tpl" | tr -d '\n')" \
+    FLUXER_ENV_TEMPLATE_B64="$(base64 < "$env_tpl" | tr -d '\n')"
 }
 
 apply_step_olla() {
@@ -212,7 +295,10 @@ apply_step_nginx() {
     SNIKKET_TWEAK_HTTPS_PORT="${SNIKKET_TWEAK_HTTPS_PORT:-5443}" \
     WG_IFACE="$WG_IFACE" DNAT_TARGETS="${DNAT_TARGETS:-10.0.1.2}" \
     OLLA_DOMAIN="${OLLA_DOMAIN:-}" \
-    OLLA_PORT="${OLLA_PORT:-40114}"
+    OLLA_PORT="${OLLA_PORT:-40114}" \
+    FLUXER_DOMAIN="${FLUXER_DOMAIN:-}" \
+    FLUXER_PORT="${FLUXER_PORT:-8080}" \
+    FLUXER_CERT="${SITES_CERT:-kunguru-sites}"
 }
 
 # Wait for Snikket's cert-manager to obtain certs (proxied through nginx :80).
@@ -248,14 +334,21 @@ do_apply() {
     fi
     [[ "$ONLY" == "wireguard-peers" ]] && apply_step_wireguard_peers
   fi
+  if [[ "$ONLY" == "snikket" && $SNIKKET_ENABLED -eq 0 ]]; then
+    echo "instance '${INSTANCE}' has no snikket block; snikket is disabled" >&2; exit 1
+  fi
+  if [[ "$ONLY" == "fluxer" && $FLUXER_ENABLED -eq 0 ]]; then
+    echo "instance '${INSTANCE}' has no fluxer block; fluxer is disabled" >&2; exit 1
+  fi
   if [[ -z "$ONLY" || "$ONLY" == "snikket" ]]; then apply_step_snikket; fi
+  if [[ -z "$ONLY" || "$ONLY" == "fluxer" ]]; then apply_step_fluxer; fi
   if [[ -z "$ONLY" || "$ONLY" == "olla" ]]; then apply_step_olla; fi
   if [[ -z "$ONLY" || "$ONLY" == "nginx" ]]; then apply_step_nginx; fi
 
   # Snikket's cert-manager obtains certs on its OWN schedule (startup + hourly
   # anacron). We never force ACME runs here. When certs exist, converge nginx
   # to HTTPS. Without --wait-certs we just tell the operator what to do.
-  if [[ -z "$ONLY" ]] && [[ -n "$SNIKKET_DOMAIN" ]]; then
+  if [[ -z "$ONLY" ]] && (( SNIKKET_ENABLED )); then
     if (( WAIT_CERTS )); then
       echo; echo "===== waiting for Snikket certificates (own schedule; HTTP-01 via nginx) ====="
       local i=0
@@ -284,7 +377,17 @@ do_check() {
   echo "== group inventory =="
   echo "  hub:            $HUB ($PUBLIC_FQDN / $PUBLIC_IP)"
   echo "  ssh user:       $BOOTSTRAP_SSH_USER (init via ${INIT_SSH_USER:-<none>})"
-  echo "  snikket domain: ${SNIKKET_DOMAIN:-<unset>} on ${SNIKKET_HOST}"
+  echo "  instance:       ${INSTANCE} (${INSTANCE_JSON})"
+  if (( SNIKKET_ENABLED )); then
+    echo "  snikket:        enabled — ${SNIKKET_DOMAIN} on ${SNIKKET_HOST}"
+  else
+    echo "  snikket:        disabled (no snikket block)"
+  fi
+  if (( FLUXER_ENABLED )); then
+    echo "  fluxer:         enabled — ${FLUXER_DOMAIN} on ${FLUXER_HOST}"
+  else
+    echo "  fluxer:         disabled (no fluxer block)"
+  fi
   echo "  olla:           ${OLLA_DOMAIN:-<unset>} on ${OLLA_HOST:-$HUB}"
   if ((${#HOST_ROLES[@]} == 1)) || [[ "${SKIP_WIREGUARD:-0}" == "1" ]]; then
     echo "  wireguard:      skipped (single host or SKIP_WIREGUARD=1)"

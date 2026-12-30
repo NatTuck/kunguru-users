@@ -1,0 +1,21 @@
+# Fluxer compose file -- rendered on the gateway host by
+# scripts/bootstrap/ensure-fluxer.sh from fluxer/kunguru.net/compose.yaml.tmpl.
+# Secret-free: Fluxer generates its own passwords/keys into the data volume.
+services:
+  fluxer:
+    image: ghcr.io/fluxerapp/fluxer:__FLUXER_VERSION__
+    restart: unless-stopped
+    stop_grace_period: 130s
+    env_file: fluxer.env
+    environment:
+      FLUXER_INSTALL_METHOD: compose
+    ports:
+      - "127.0.0.1:__FLUXER_PORT__:8080"
+      - "7881:7881"
+      - "7882:7882/udp"
+    volumes:
+      - fluxer-data:/var/lib/fluxer
+
+volumes:
+  fluxer-data:
+    name: fluxer-data
