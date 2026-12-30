@@ -173,6 +173,9 @@ export function agentUsername(username: string): string {
 }
 
 export interface ProvisionResult {
+  // 0 when the run had nothing to do (e.g. a password sync on a deployment with
+  // no XMPP platform): no job row exists to inspect (toProvisionView maps it to
+  // a null jobId so the UI does not offer a job log).
   jobId: number;
   status: JobStatus;
   failedStep?: string;

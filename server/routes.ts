@@ -156,11 +156,18 @@ function parseId(raw: unknown): number | null {
 
 function toProvisionView(r: ProvisionResult): {
   ok: boolean;
-  jobId: number;
+  jobId: number | null;
   status: string;
   failedStep?: string;
 } {
-  return { ok: r.status === "succeeded", jobId: r.jobId, status: r.status, failedStep: r.failedStep };
+  // jobId 0 = the run was a no-op (no job row); expose null so the UI does not
+  // offer a job log for a job that does not exist.
+  return {
+    ok: r.status === "succeeded",
+    jobId: r.jobId > 0 ? r.jobId : null,
+    status: r.status,
+    failedStep: r.failedStep,
+  };
 }
 
 function currentUserId(res: {
