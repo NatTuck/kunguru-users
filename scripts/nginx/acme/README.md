@@ -2,7 +2,7 @@
 
 The account/site vhost (`kunguru-user-sites`), the admin app vhost
 (`kunguru-users`), the gateway vhost (`olla-llm`), and the Fluxer vhost
-(`fluxer-<name>`) all reuse one cert,
+(`fluxer-<label>`, e.g. `fluxer-fluxer`) all reuse one cert,
 `/etc/letsencrypt/live/<sitesCert>/`, issued and renewed here.
 
 ## What it covers

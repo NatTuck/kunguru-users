@@ -1,10 +1,10 @@
 # Instance configs
 
-Each `<name>.json` is a deployment identity (domain, XMPP domain, host list,
-LLM gateway endpoint). Select one with `KUNGURU_INSTANCE=<name>`; there are no
-built-in defaults, and a missing file or field refuses to start. No secrets live
-here — they stay in the host's env file (the Olla app key) and in the gateway's
-keys file.
+Each `<name>.json` is a deployment identity (domain, host list, LLM gateway
+endpoint, and the optional `snikket` / `fluxer` platform blocks — see below).
+Select one with `KUNGURU_INSTANCE=<name>`; there are no built-in defaults, and a
+missing file or field refuses to start. No secrets live here — they stay in the
+host's env file (the Olla app key) and in the gateway's keys file.
 
 | File | Topology |
 |---|---|
@@ -41,7 +41,7 @@ Both are optional and have the same shape:
   block; a config that still has them is refused at startup with a message
   naming the block.
 - Bootstrap picks the instance by `INSTANCE=<name>` in `group.conf` (or
-  `--instance <name>`), default `kunguru.net`, and runs the `snikket`/`fluxer`
+  `--instance <name>`; required, no default), and runs the `snikket`/`fluxer`
   steps only when the corresponding block is present. The Fluxer operational
   knobs (`FLUXER_VERSION`, `FLUXER_LIVEKIT_NODE_IP`,
   `FLUXER_BACKUP_SCHEDULE/KEEP/HOUR`) stay in `group.conf`; the secret-free

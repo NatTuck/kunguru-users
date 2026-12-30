@@ -23,6 +23,9 @@ dev machine.
 - XMPP: Snikket on the gateway host, `chat.<base>` (see `notes/snikket-install.md`).
 - Fluxer: `fluxer.kunguru.net` on the gateway host (drongo) — see
   `notes/fluxer.md`. Its secret-free config is tracked at
-  `fluxer/<instance>/`. Agent integration is a follow-up.
+  `fluxer/<instance>/`. Live on kunguru.net since 2026-12-30 (username
+  identity, registration closed, captcha off, admin `kunguru_admin`; the
+  password is on drongo in `/etc/kunguru/fluxer/admin.env`). Agent integration
+  is a follow-up.
 - Both are optional per instance: the instance JSON's `snikket` / `fluxer`
   block decides whether that platform is part of the deployment.

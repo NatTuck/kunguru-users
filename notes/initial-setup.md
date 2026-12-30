@@ -44,7 +44,7 @@ Fill at minimum:
 | `INIT_SSH_USER` | sudo-capable account used once to grant ssh access |
 | `CONTROLLER_SSH_KEY` | this controller's public key to authorize |
 | `PUBLIC_IP`, `PUBLIC_FQDN` | hub's public IP and hostname |
-| `INSTANCE` | which `deploy/instances/<name>.json` decides the platforms (default `kunguru.net`) |
+| `INSTANCE` | which `deploy/instances/<name>.json` decides the platforms (required; no default) |
 | `WG_IFACE/HUB_IP/SUBNET/PORT` | existing hub interface facts (adopted, never rebuilt) |
 | `SNIKKET_ADMIN_EMAIL` | Snikket admin email (**email required**; host + domain come from the instance JSON's `snikket` block) |
 | `SNIKKET_TWEAK_*_PORT` | Snikket web ports behind nginx (5080/5443) |

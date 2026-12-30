@@ -55,6 +55,19 @@ export default function XmppSetup() {
   const domain = config?.xmppDomain ?? "";
   const jid = domain ? `${user.username}@${domain}` : "";
 
+  // XMPP (Snikket) is an optional platform: without a snikket block in the
+  // instance config there is no XMPP server to point people at.
+  if (config && !domain) {
+    return (
+      <div className="mx-auto max-w-2xl">
+        <h1 className="mb-2 text-2xl font-semibold tracking-tight">Setting up XMPP</h1>
+        <p className="text-sm text-neutral-500">
+          XMPP is not configured for this deployment.
+        </p>
+      </div>
+    );
+  }
+
   return (
     <div className="mx-auto max-w-2xl">
       <h1 className="mb-2 text-2xl font-semibold tracking-tight">Setting up XMPP</h1>

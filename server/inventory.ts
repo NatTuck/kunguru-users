@@ -20,9 +20,6 @@ export const SCRIPTS_DIR =
 // the deployment has no XMPP platform (no `snikket` block in the instance JSON).
 export const SNIKKET_HOST_NAME = config.snikket?.host ?? "";
 
-// Host name that runs Fluxer, or "" when the deployment has no Fluxer.
-export const FLUXER_HOST_NAME = config.fluxer?.host ?? "";
-
 // Static-site label of the instance documentation (e.g. docs.<base>).
 export const DOCS_SITE_LABEL = config.docsSite;
 

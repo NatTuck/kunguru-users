@@ -350,7 +350,9 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
       }
       if (s.def.name === "soul") {
         env.KUNGURU_GROUP_MEMBERS = (opts.groupMembers ?? []).join(" ");
-        env.KUNGURU_XMPP_DOMAIN = XMPP_DOMAIN;
+        // XMPP is optional: with no snikket block there is no domain and no
+        // JID allowlist to write (ensure-soul.sh skips it when unset).
+        if (XMPP_DOMAIN) env.KUNGURU_XMPP_DOMAIN = XMPP_DOMAIN;
         if (BASE_DOMAIN) env.KUNGURU_BASE_DOMAIN = BASE_DOMAIN;
         env.KUNGURU_AUTH_HOST = PRIVATE_DOMAIN;
         env.KUNGURU_DOCS_URL = docsUrl;
@@ -943,7 +945,7 @@ export async function ensureGroupMembership(
         env: {
           USERNAME: group.username,
           KUNGURU_GROUP_MEMBERS: members.join(" "),
-          KUNGURU_XMPP_DOMAIN: XMPP_DOMAIN,
+          ...(XMPP_DOMAIN ? { KUNGURU_XMPP_DOMAIN: XMPP_DOMAIN } : {}),
         },
         timeoutMs: 120_000,
       });

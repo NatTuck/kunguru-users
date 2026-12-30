@@ -42,7 +42,9 @@ WG_PEER_DEFAULT_GATEWAY="0"
 # vhost run); a `fluxer` block present = Fluxer on; absent = disabled. Their
 # host/domain come from that JSON — do not set SNIKKET_HOST/SNIKKET_DOMAIN
 # here (they are ignored with a warning).
-INSTANCE="kunguru.net"
+# REQUIRED: name a deploy/instances/<name>.json for THIS deployment (its
+# gatewayHost and platform hosts must match the inventory below).
+INSTANCE=""
 
 # --- Snikket (operational knobs; enabled by the instance's snikket block) ---
 # REQUIRED for the snikket step; e.g. you@ironbeard.com
@@ -85,7 +87,7 @@ OLLA_UPSTREAM_URL="https://raven.ferrus.net"
 OLLA_UPSTREAM_TOKEN=""
 
 # --- Host roles ---
-# role `hub`     : WireGuard hub + nginx + Snikket + Olla public machine.
+# role `hub`     : WireGuard hub + nginx + Snikket + Fluxer + Olla public machine.
 # role `lanpeer` : reachable from the hub over the existing peer LAN; no local wg.
 # role `peer`    : has its own wg interface dialing the hub (the wireguard-peers
 #                  step generates its key, writes its config, and adds it to the

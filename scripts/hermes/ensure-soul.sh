@@ -50,8 +50,9 @@ for m in $members; do
     roster+="- ${m} (${m}@${domain})"$'\n'
     allowed+="${m}@${domain} "
   else
+    # No XMPP platform in this deployment: list the member by name only and
+    # leave the JID allowlist empty (it is skipped below).
     roster+="- ${m}"$'\n'
-    allowed+="${m} "
   fi
 done
 allowed="${allowed% }"
@@ -130,7 +131,9 @@ else
   log "wrote: ${hermes_home}/SOUL.md"
 fi
 
-if [[ -z "$allowed" ]]; then
+if [[ -z "$domain" ]]; then
+  warn "no KUNGURU_XMPP_DOMAIN (XMPP disabled); leaving XMPP_ALLOWED_USERS untouched"
+elif [[ -z "$allowed" ]]; then
   warn "no members; leaving XMPP_ALLOWED_USERS untouched"
 elif [[ ! -f "${hermes_home}/.env" ]]; then
   warn "no ${hermes_home}/.env yet; skipping the XMPP allowlist (provision the agent first)"

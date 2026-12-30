@@ -63,7 +63,13 @@ need PUBLIC_FQDN
 # deploy/instances/<name>.json decides which messaging platforms this
 # deployment runs: a `snikket` / `fluxer` block present = enabled; absent =
 # disabled. The name comes from --instance or INSTANCE= in group.conf.
-INSTANCE="${INSTANCE_ARG:-${INSTANCE:-kunguru.net}}"
+# INSTANCE names deploy/instances/<name>.json; it is required (no built-in
+# default) so a deployment can never silently adopt another one's identity.
+INSTANCE="${INSTANCE_ARG:-${INSTANCE:-}}"
+[[ -n "$INSTANCE" ]] || {
+  echo "group.conf: missing INSTANCE (or pass --instance <name>): the instance JSON decides the platforms and domains" >&2
+  exit 1
+}
 REPO_ROOT="$(cd "$DIR/../.." && pwd)"
 INSTANCE_JSON="${REPO_ROOT}/deploy/instances/${INSTANCE}.json"
 [[ -f "$INSTANCE_JSON" ]] || { echo "instance config not found: $INSTANCE_JSON" >&2; exit 1; }
@@ -102,9 +108,22 @@ eval "$inst_vars"
 # Snikket/Fluxer enabled iff their block is present (host + domain non-empty).
 SNIKKET_ENABLED=0; [[ -n "$SNIKKET_HOST" && -n "$SNIKKET_DOMAIN" ]] && SNIKKET_ENABLED=1
 FLUXER_ENABLED=0;  [[ -n "$FLUXER_HOST"  && -n "$FLUXER_DOMAIN"  ]] && FLUXER_ENABLED=1
+[[ -n "$SITES_CERT" ]] || { echo "${INSTANCE_JSON}: \"sitesCert\" is required (the shared TLS cert name)" >&2; exit 1; }
 
 declare -A SSH_BY_HOST=()
 for h in "${!HOST_ROLES[@]}"; do SSH_BY_HOST[$h]="${HOST_SSH[$h]:-$h}"; done
+
+# A platform block's host must name a host in the inventory (server/config.ts
+# enforces the same thing for the app); otherwise SSH_BY_HOST[$host] would fail
+# later with an opaque "unbound variable".
+if (( SNIKKET_ENABLED )) && [[ -z "${SSH_BY_HOST[$SNIKKET_HOST]:-}" ]]; then
+  echo "${INSTANCE_JSON}: snikket.host '${SNIKKET_HOST}' is not a host in group.conf (HOST_ROLES/HOST_SSH)" >&2
+  exit 1
+fi
+if (( FLUXER_ENABLED )) && [[ -z "${SSH_BY_HOST[$FLUXER_HOST]:-}" ]]; then
+  echo "${INSTANCE_JSON}: fluxer.host '${FLUXER_HOST}' is not a host in group.conf (HOST_ROLES/HOST_SSH)" >&2
+  exit 1
+fi
 
 HUB=""
 for h in "${!HOST_ROLES[@]}"; do [[ "${HOST_ROLES[$h]}" == "hub" ]] && HUB="$h"; done
@@ -139,7 +158,7 @@ echo "  wg:    $(ip -brief addr show 2>/dev/null | grep -q wg && echo up || echo
 echo "  docker:$(command -v docker >/dev/null && docker --version || echo none)"
 echo "  nginx: $(command -v nginx >/dev/null && nginx -v 2>&1 || echo none)"
   echo "  snikket:$(docker inspect snikket >/dev/null 2>&1 && echo containers-present || (test -d /etc/snikket && echo config-only || echo none))"
-  echo "  fluxer: $(docker inspect fluxer >/dev/null 2>&1 && echo container-present || (test -f /opt/fluxer/compose.yaml && echo config-only || echo none))  health=$(curl -fsS -m 3 http://127.0.0.1:8080/_health 2>/dev/null || echo down)"
+  echo "  fluxer: $(test -f /opt/fluxer/compose.yaml && echo config-present || echo none)  health=$(curl -fsS -m 3 http://127.0.0.1:'"${FLUXER_PORT:-8080}"'/_health 2>/dev/null || echo down)"
   echo "  olla:  $(systemctl is-active olla 2>/dev/null || echo none)"'
   ssh -o BatchMode=yes -o ConnectTimeout=10 "${user}@${rhost}" 'sudo -n bash -s' <<<"$stmt"
 }
@@ -296,9 +315,10 @@ apply_step_nginx() {
     WG_IFACE="$WG_IFACE" DNAT_TARGETS="${DNAT_TARGETS:-10.0.1.2}" \
     OLLA_DOMAIN="${OLLA_DOMAIN:-}" \
     OLLA_PORT="${OLLA_PORT:-40114}" \
+    SITES_CERT="$SITES_CERT" \
     FLUXER_DOMAIN="${FLUXER_DOMAIN:-}" \
     FLUXER_PORT="${FLUXER_PORT:-8080}" \
-    FLUXER_CERT="${SITES_CERT:-kunguru-sites}"
+    FLUXER_CERT="$SITES_CERT"
 }
 
 # Wait for Snikket's cert-manager to obtain certs (proxied through nginx :80).

@@ -426,8 +426,9 @@ api.post("/auth/password", requireAuth, async (req, res) => {
 // --- Public config ---
 // Domain names the SPA needs to build per-account tool URLs (`<account>.<base>`
 // app, `<account>-dev.<base>` app-dev, `<account>-agent.<base>` WebUI, and
-// `<label>.<base>` static sites) and the XMPP domain. Public: these are DNS
-// names. The login app's own host is server-side only.
+// `<label>.<base>` static sites) and the messaging platform domains (XMPP via
+// Snikket, and Fluxer). Empty = that platform is disabled for this deployment.
+// Public: these are DNS names. The login app's own host is server-side only.
 api.get("/config", (_req, res) => {
   res.json({
     baseDomain: BASE_DOMAIN,
@@ -956,6 +957,10 @@ api.post("/users/:id/reset-password", requireAuth, requireAdmin, async (req, res
 const MESSAGE_MAX = 2000;
 
 api.post("/users/:id/message", requireAuth, requireAdmin, async (req, res) => {
+  if (!XMPP_DOMAIN) {
+    res.status(400).json({ error: "XMPP is not configured for this deployment" });
+    return;
+  }
   const id = parseId(req.params.id);
   if (id == null) {
     res.status(400).json({ error: "invalid id" });
@@ -2469,6 +2474,10 @@ api.post("/groups/:id/hermes", requireAuth, (req, res) => {
 // Message as the group's agent to a chosen member (a group has no single home
 // channel, so the sender picks).
 api.post("/groups/:id/message", requireAuth, async (req, res) => {
+  if (!XMPP_DOMAIN) {
+    res.status(400).json({ error: "XMPP is not configured for this deployment" });
+    return;
+  }
   const id = parseId(req.params.id);
   if (id == null) {
     res.status(400).json({ error: "invalid id" });
