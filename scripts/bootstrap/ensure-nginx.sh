@@ -227,16 +227,24 @@ if [[ -n "${olla_domain}" ]]; then
   osite="olla-${olla_domain%%.*}"
   ovhost="/etc/nginx/sites-available/${osite}"
   # Cert: a per-name certbot cert when one exists, otherwise the shared
-  # wildcard (sitesCert) that already covers *.domain (the deployment's
-  # certbot layout). Without either, stay HTTP-only rather than emit a 443
-  # block pointing at a missing cert (which would fail `nginx -t`).
+  # wildcard (sitesCert) -- but only when that cert actually covers this name
+  # (its SANs include *.parent-of-olla_domain). Without a covering cert, stay
+  # HTTP-only rather than emit a 443 block pointing at a missing/foreign cert
+  # (which would fail `nginx -t` or serve a name mismatch).
   olla_cert=""
   if [[ -f "/etc/letsencrypt/live/${olla_domain}/fullchain.pem" && \
         -f "/etc/letsencrypt/live/${olla_domain}/privkey.pem" ]]; then
     olla_cert="${olla_domain}"
   elif [[ -n "${SITES_CERT:-}" && -f "/etc/letsencrypt/live/${SITES_CERT}/fullchain.pem" && \
           -f "/etc/letsencrypt/live/${SITES_CERT}/privkey.pem" ]]; then
-    olla_cert="${SITES_CERT}"
+    olla_parent="${olla_domain#*.}"
+    if cmd_exists openssl && \
+       openssl x509 -in "/etc/letsencrypt/live/${SITES_CERT}/fullchain.pem" -noout -text 2>/dev/null \
+         | grep -q "DNS:\*\.${olla_parent}\b"; then
+      olla_cert="${SITES_CERT}"
+    else
+      log "shared cert ${SITES_CERT} does not cover ${olla_domain} (no DNS:*.${olla_parent} SAN); staying HTTP-only"
+    fi
   fi
   has_ocert=0
   [[ -n "$olla_cert" ]] && has_ocert=1
