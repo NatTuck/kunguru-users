@@ -199,12 +199,15 @@ fi
 rm -f "$tmp"
 [[ -e "/etc/nginx/sites-enabled/${site}" ]] || ln -s "$vhost" "/etc/nginx/sites-enabled/${site}"
 # Retire the old certbot-managed vhost for the same names (it conflicts on
-# server_name and would shadow this one).
-legacy_snikket="${SNIKKET_DOMAIN}"
-if [[ "$legacy_snikket" != "$site" && -e "/etc/nginx/sites-enabled/${legacy_snikket}" ]]; then
-  rm -f "/etc/nginx/sites-enabled/${legacy_snikket}"
-  log "retired legacy nginx vhost symlink: ${legacy_snikket}"
-fi
+# server_name and would shadow this one). Only a symlink is removed; the file
+# stays in sites-available.
+for legacy_snikket in "${SNIKKET_DOMAIN}" "${SNIKKET_DOMAIN}.conf"; do
+  [[ "$legacy_snikket" == "$site" ]] && continue
+  if [[ -L "/etc/nginx/sites-enabled/${legacy_snikket}" ]]; then
+    rm -f "/etc/nginx/sites-enabled/${legacy_snikket}"
+    log "retired legacy nginx vhost symlink: ${legacy_snikket}"
+  fi
+done
 else
   log "no SNIKKET_DOMAIN; skipping the Snikket vhost"
 fi
