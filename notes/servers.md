@@ -24,8 +24,10 @@ dev machine.
 - Fluxer: `fluxer.kunguru.net` on the gateway host (drongo) — see
   `notes/fluxer.md`. Its secret-free config is tracked at
   `fluxer/<instance>/`. Live on kunguru.net since 2026-12-30 (username
-  identity, registration closed, captcha off, admin `kunguru_admin`; the
-  password is on drongo in `/etc/kunguru/fluxer/admin.env`). Agent integration
-  is a follow-up.
+  identity, registration closed, captcha off). Its admin account is the app's
+  `kunguru` user (bootstrap-only password in `/etc/kunguru/fluxer/admin.env` on
+  drongo; the app adopts the account and syncs the shared password). One Fluxer
+  account per individual kunguru user; the app's admin API key is in
+  `/etc/kunguru/fluxer/api-key.env`. Agent integration is a follow-up.
 - Both are optional per instance: the instance JSON's `snikket` / `fluxer`
   block decides whether that platform is part of the deployment.

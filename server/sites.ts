@@ -210,8 +210,22 @@ function isProvisionableLabel(value: unknown): value is string {
   return true;
 }
 
-/** Account names (users and groups) share the label namespace. */
+// An individual user's username is also their Fluxer account name, and Fluxer
+// allows only Latin letters, digits and underscore (no hyphens). Restricting
+// kunguru usernames to lowercase letters/digits keeps the two names identical
+// (one Fluxer account per kunguru user, no mapping). Groups never get a Fluxer
+// account and keep the hyphen-allowing label rule below.
+const USERNAME_RE = /^[a-z][a-z0-9]{0,31}$/;
+
+/** Individual user names (Fluxer-compatible: no hyphens, no underscores). */
 export function isProvisionableUsername(value: unknown): value is string {
+  if (typeof value !== "string" || !USERNAME_RE.test(value)) return false;
+  if (RESERVED_LABELS.has(value)) return false;
+  return true;
+}
+
+/** Group names: same DNS-label rule as static-site labels (hyphens allowed). */
+export function isProvisionableGroupName(value: unknown): value is string {
   return isProvisionableLabel(value);
 }
 
@@ -223,3 +237,7 @@ export function isProvisionableSiteLabel(value: unknown): value is string {
 /** Human-readable rule text for API validation errors. */
 export const LABEL_RULE =
   "lowercase letters/digits/hyphens, starting with a letter, at most 32, not ending in '-dev' or '-agent', not reserved";
+
+/** Rule text for individual usernames (no hyphens; see USERNAME_RE). */
+export const USERNAME_RULE =
+  "lowercase letters/digits, starting with a letter, at most 32, not reserved";

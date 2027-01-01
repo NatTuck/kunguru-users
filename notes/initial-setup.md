@@ -86,6 +86,11 @@ Run each step or the whole thing — every step is idempotent and safe to re-run
 # (c2) stand up Fluxer (full instance: voice/video, search, unfurl, web app,
 #      admin panel; proxy mode behind nginx; automated first-start setup)
 #      only when the instance JSON has a `fluxer` block -- see notes/fluxer.md
+#      The Fluxer admin account is the app's default admin user `kunguru`
+#      (bootstrap-only password in /etc/kunguru/fluxer/admin.env); the step also
+#      mints the app's full-capability admin API key into
+#      /etc/kunguru/fluxer/api-key.env -- copy it to the app env as
+#      FLUXER_API_KEY (like OLLA_APP_KEY).
 ./scripts/bootstrap/bootstrap.sh --apply --only fluxer
 
 # (d) stand up the Olla LLM gateway (binary + /etc/olla config/keys/secrets;

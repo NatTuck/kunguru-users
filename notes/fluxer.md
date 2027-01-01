@@ -35,13 +35,26 @@ Related: `notes/initial-setup.md` (bootstrap), `notes/deploy.md` (app deploy),
 | `/opt/fluxer/compose.yaml` | root 0644 | rendered from `fluxer/<instance>/compose.yaml.tmpl` |
 | `/opt/fluxer/fluxer.env` | root 0644 | rendered from `fluxer/<instance>/fluxer.env.tmpl` (no secrets) |
 | `fluxer-data` volume → `/var/lib/fluxer` | fluxer uid 65532 | database, uploads, search index, certificates, **`secrets.env`**, `VERSION`, backups |
-| `/etc/kunguru/fluxer/admin.env` | root 0600 | the bootstrap-created admin account (`FLUXER_ADMIN_USERNAME`, `FLUXER_ADMIN_PASSWORD`) |
+| `/etc/kunguru/fluxer/admin.env` | root 0600 | the bootstrap admin account (`FLUXER_ADMIN_USERNAME=kunguru`, `FLUXER_ADMIN_PASSWORD`) — bootstrap-only; the app adopts the account and pushes the shared kunguru password |
+| `/etc/kunguru/fluxer/api-key.env` | root 0600 | the full-capability (`*`) admin API key the app uses (`FLUXER_API_KEY`, `FLUXER_API_URL`); minted once by the bootstrap |
 | `/etc/nginx/sites-available/fluxer-<label>` | root 0644 | the reverse-proxy vhost (written by `ensure-nginx.sh`; `<label>` is the first domain label, so `fluxer.kunguru.net` → `fluxer-fluxer`) |
 
 Fluxer generates its own passwords and keys on first start into
 `/var/lib/fluxer/secrets.env`; they never leave the machine except in backups.
-The admin password is generated once by the bootstrap into
-`/etc/kunguru/fluxer/admin.env` (0600) and is **never printed** — read it there.
+
+The Fluxer admin account is the app's default admin user **`kunguru`** (user id
+1 in `kunguru-users`): there is no platform-only extra account, one Fluxer
+account per individual kunguru user. Its bootstrap-only password is generated
+into `/etc/kunguru/fluxer/admin.env` (0600) and is **never printed**. The app
+later adopts this Fluxer account for the `kunguru` user and syncs the shared
+kunguru password into it, so the `admin.env` password goes stale by design (it
+is only used by the bootstrap itself: first-start config + minting the API key).
+
+The app's credential is the admin API key in
+`/etc/kunguru/fluxer/api-key.env` (0600): `FLUXER_API_KEY=fa_...` (a `*`-ACL
+key, no expiry, created by `kunguru` at first start) and `FLUXER_API_URL`
+(`http://127.0.0.1:8080/api/v1`). Copy the key into the app env as
+`FLUXER_API_KEY` (see `notes/deploy.md` §3), like `OLLA_APP_KEY`.
 
 ## Ports
 
@@ -100,8 +113,8 @@ The HTTP API is reached through the edge at **`/api/v1/...`** (the edge strips
 1. `fluxerd setup-token` → the one-time setup token.
 2. `PUT /api/v1/instance/setup/account-identity` `{mode: "username", tag_style:
    "none", setup_token}`.
-3. The first **admin** account (`kunguru_admin`, full `*` ACL) is created over
-   the operator socket (`fluxerd users create kunguru_admin --admin`, which is
+3. The first **admin** account (`kunguru`, full `*` ACL) is created over
+   the operator socket (`fluxerd users create kunguru --admin`, which is
    not captcha-gated), then its password is set through a one-time reset link
    (`fluxerd users reset-link` → `POST /api/v1/auth/reset`, also not
    captcha-gated). The link is `<base>/reset/?token=<token>`. The generated
@@ -112,6 +125,29 @@ The HTTP API is reached through the edge at **`/api/v1/...`** (the edge strips
    `registration.admin_registration_urls_enabled=false`, direct messages on,
    `app_public.setup.configured=true` (finishes the wizard and retires the setup
    token).
+5. Mint the app's admin API key: `POST /api/v1/admin/api-keys`
+   `{name: "kunguru-users", acls: ["*"]}` → `{key_id, key, ...}`; the `key`
+   (`fa_<id>_<secret>`, shown once) is written to
+   `/etc/kunguru/fluxer/api-key.env` (0600).
+
+A **converge pass** runs on every `--apply --only fluxer` even when setup is
+already configured: it signs in as the admin with the stored bootstrap password,
+renames a legacy `kunguru_admin` account to `kunguru` when present, and mints the
+API key only when `api-key.env` is missing.
+
+The bootstrap **does not own the admin password after first start**: the app
+adopts the `kunguru` Fluxer account and pushes the shared kunguru password into
+it, so the `admin.env` value goes stale by design. A re-run therefore never
+resets that password. If the stored password no longer signs in:
+
+- `api-key.env` already exists → nothing to do; the converge pass logs that and
+  exits successfully (the app's key is what matters, not the bootstrap session).
+- `api-key.env` is missing (a fresh volume with a stale `admin.env`, or a
+  deleted key) → the pass mints a session only when the admin account is
+  actually absent (it creates the admin over the operator socket); if the
+  account exists, it **fails loudly** rather than clobbering the app-managed
+  password. Reset the password by hand with `fluxerd users reset-link kunguru`
+  (see Troubleshooting) and re-run.
 
 To recover from a wedged first start, the simplest reset is to drop the volume
 and re-run: `docker compose down && docker volume rm fluxer-data`, then
@@ -122,6 +158,56 @@ To re-run after an upgrade or a manual change:
 ```sh
 ./scripts/bootstrap/bootstrap.sh --apply --only fluxer
 ```
+
+## Accounts
+
+Fluxer is a first-class platform like Snikket/XMPP: when the instance JSON has
+a `fluxer` block, provisioning converges each individual kunguru user's Fluxer
+account — no separate "link" action.
+
+- **One Fluxer account per individual kunguru user** (`users.kind = 'user'`).
+  Groups never get a Fluxer account.
+- **The Fluxer username is the kunguru username.** Fluxer allows only Latin
+  letters, digits and underscore, so individual kunguru usernames are restricted
+  to lowercase letters/digits (`^[a-z][a-z0-9]{0,31}$`, no hyphens — see
+  `USERNAME_RULE` in `server/sites.ts`). Group names keep the hyphen rule.
+- The mapping lives in the app DB: `fluxer_accounts(user_id PRIMARY KEY,
+  fluxer_user_id UNIQUE, fluxer_username)`.
+- Provisioning: the `fluxer-account` step of the `standard-account` profile
+  (after the Snikket steps, before `hermes`) runs in-process against the admin
+  API — adopt an account already named the same, else create it
+  (`POST /api/v1/admin/users`), record the mapping, and set the password when
+  the account is new or the run forces it (create/enable). A plain repair
+  ensures the account exists and is mapped but never changes the password.
+  The `account-repair` profile includes the same step for individual users
+  (groups are skipped), so the existing accounts get their Fluxer account on
+  the next fleet repair.
+- **An account created by a repair (or by `fluxer-reconcile --apply`) has no
+  password**: the app stores only a password hash, so it cannot push the
+  existing shared password. The step logs that and an admin should
+  reset-password (or the user changes their password, which syncs it) to set
+  it — until then that Fluxer account cannot be signed in to.
+- Password sync: `fluxer-password` in the `password-sync` profile runs at the
+  same three call sites as XMPP — self-service `/auth/password` (aborts the
+  change if the sync fails), admin reset-password, and disable (randomizes the
+  password and terminates the Fluxer sessions). Enable forces the new shared
+  password.
+- Reconcile: `pnpm fluxer-reconcile` (dry run by default) reports owners missing
+  a Fluxer account, mapped rows whose Fluxer user is gone, and **extras** (Fluxer
+  accounts with no kunguru owner). The admin account (`kunguru`, or any account
+  holding the `*` ACL) is expected and is reported as a note, never as an extra;
+  `--close-extras` refuses to close it. `--apply` creates/adopts missing accounts
+  and drops stale mappings; `--close-extras` (with `--apply`) closes extras via
+  `PUT /api/v1/admin/users/:id/deletion {immediate: true}` (falling back to a
+  14-day scheduled deletion if the instance refuses `immediate`) — irreversible,
+  never implied by `--apply` alone. A closed account keeps appearing in
+  `GET /admin/users` until its scheduled deletion completes (Fluxer sets
+  `pending_deletion_at`); the reconcile reports those as already scheduled and
+  does not count them as drift.
+- The app env needs `FLUXER_API_KEY` (and optionally `FLUXER_API_URL`) — see
+  `notes/deploy.md` §3. Without the key the fluxer steps fail loudly. The
+  default `FLUXER_API_URL` is the gateway's loopback edge, so the app and the
+  gateway must be co-located unless `FLUXER_API_URL` is set to the public URL.
 
 ## Day-to-day
 
@@ -193,10 +279,21 @@ server added with `rexctl voice add`).
   host and open it in a browser:
 
   ```sh
-  docker compose exec fluxer fluxerd users reset-link kunguru_admin
+  docker compose exec fluxer fluxerd users reset-link kunguru
   ```
 
   The link works once for an hour. The same command works for any account.
+- **Lost / revoked admin API key** — the app's key lives in the app env
+  (`FLUXER_API_KEY` in `~/.config/kunguru-users.env`); `api-key.env` on the
+  gateway is only the bootstrap's copy. If the app env still has the key, just
+  rewrite `/etc/kunguru/fluxer/api-key.env` from it. If the key really must be
+  re-minted, the bootstrap cannot sign in as `kunguru` once the app manages
+  that account's password, so reset it first with
+  `docker compose exec fluxer fluxerd users reset-link kunguru`, write the new
+  password into `admin.env`, delete `api-key.env`, and re-run
+  `./scripts/bootstrap/bootstrap.sh --apply --only fluxer`; the converge pass
+  then mints a fresh key (copy it to the app env). Without that reset the
+  re-run fails loudly rather than clobbering the app-managed password.
 - **Calls fail while chat works** — ports 7881 TCP / 7882 UDP are not reachable
   from the client (provider firewall, or `FLUXER_LIVEKIT_NODE_IP` wrong). Verify
   `ss -tlnp | grep 7881` and `ss -ulnp | grep 7882` on the gateway host.

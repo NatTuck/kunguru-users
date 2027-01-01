@@ -76,6 +76,13 @@ export interface Account {
   agent_token_hash: string | null;
 }
 
+export interface FluxerAccountRow {
+  user_id: number;
+  fluxer_user_id: string;
+  fluxer_username: string;
+  created_at: string;
+}
+
 export interface JobRow {
   id: number;
   host_id: number | null;
@@ -193,6 +200,16 @@ export const SCHEMA = `
     agent_token_hash TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (user_id, host_id)
+  );
+
+  -- One Fluxer account per individual kunguru user (users.kind = 'user').
+  -- The Fluxer username equals the kunguru username; the id is Fluxer's.
+  -- Groups never get a Fluxer account, so there is no row for them.
+  CREATE TABLE IF NOT EXISTS fluxer_accounts (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    fluxer_user_id TEXT NOT NULL UNIQUE,
+    fluxer_username TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 `;
 
@@ -715,19 +732,22 @@ export function listSiteUsers(db: Database.Database): SiteAccountRow[] {
 }
 
 // Minimal account row for operations that only need to reach a host (agent
-// update, WebUI restart).
+// update, WebUI restart). `kind` lets callers tell individual users from
+// groups (groups never get a Fluxer account).
 export interface SiteUserRow {
   id: number;
   username: string;
+  kind: "user" | "group";
   ssh_target: string;
 }
 
-// Enabled users on an enabled host whose account is active: the set that
+// Enabled accounts on an enabled host whose account is active: the set that
 // actually has a running Hermes WebUI unit to restart.
 export function listActiveAccountUsers(db: Database.Database): SiteUserRow[] {
   return db
     .prepare(
-      `SELECT u.id AS id, u.username AS username, h.ssh_target AS ssh_target
+      `SELECT u.id AS id, u.username AS username, u.kind AS kind,
+              h.ssh_target AS ssh_target
        FROM users u
        JOIN accounts a ON a.user_id = u.id
        JOIN hosts h ON h.id = a.host_id
@@ -1109,6 +1129,52 @@ export function getAccountByUserHost(
   return db
     .prepare("SELECT * FROM accounts WHERE user_id = ? AND host_id = ?")
     .get(userId, hostId) as Account | undefined;
+}
+
+// --- Fluxer accounts (one per individual kunguru user) ---
+
+export function getFluxerAccount(
+  db: Database.Database,
+  userId: number,
+): FluxerAccountRow | undefined {
+  return db
+    .prepare("SELECT * FROM fluxer_accounts WHERE user_id = ?")
+    .get(userId) as FluxerAccountRow | undefined;
+}
+
+export function getFluxerAccountByFluxerId(
+  db: Database.Database,
+  fluxerUserId: string,
+): FluxerAccountRow | undefined {
+  return db
+    .prepare("SELECT * FROM fluxer_accounts WHERE fluxer_user_id = ?")
+    .get(fluxerUserId) as FluxerAccountRow | undefined;
+}
+
+/** Record (or re-point) the Fluxer account mapped to a kunguru user. */
+export function upsertFluxerAccount(
+  db: Database.Database,
+  userId: number,
+  fluxerUserId: string,
+  fluxerUsername: string,
+): void {
+  db.prepare(
+    `INSERT INTO fluxer_accounts (user_id, fluxer_user_id, fluxer_username)
+     VALUES (?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       fluxer_user_id = excluded.fluxer_user_id,
+       fluxer_username = excluded.fluxer_username`,
+  ).run(userId, fluxerUserId, fluxerUsername);
+}
+
+export function deleteFluxerAccount(db: Database.Database, userId: number): void {
+  db.prepare("DELETE FROM fluxer_accounts WHERE user_id = ?").run(userId);
+}
+
+export function listFluxerAccounts(db: Database.Database): FluxerAccountRow[] {
+  return db
+    .prepare("SELECT * FROM fluxer_accounts ORDER BY user_id ASC")
+    .all() as FluxerAccountRow[];
 }
 
 // --- Static sites (owner-scoped: a user or a group) ---

@@ -11,8 +11,14 @@
 #         set via a one-time reset link (/api/v1/auth/reset is not captcha-gated)
 #       - instance config: captcha off, registration closed (no admin
 #         registration URLs), direct messages on, setup marked configured
-#   * the admin password is stored host-side in /etc/kunguru/fluxer/admin.env
-#     (0600); it is never printed
+#   * the admin account is the app's default admin user `kunguru` (user id 1 in
+#     kunguru-users). Its bootstrap-only password is stored host-side in
+#     /etc/kunguru/fluxer/admin.env (0600) and never printed. The app later
+#     adopts this Fluxer account for the kunguru user and pushes the shared
+#     kunguru password into it, so admin.env goes stale by design.
+#   * a full-capability ("*") admin API key for the app is minted once from
+#     the admin session and stored in /etc/kunguru/fluxer/api-key.env (0600):
+#     the app reads FLUXER_API_KEY from its own env (~/.config/kunguru-users.env).
 #
 # Fluxer runs in PROXY mode behind the gateway nginx (which owns 80/443 and
 # terminates TLS); Fluxer serves plain HTTP on 127.0.0.1:FLUXER_PORT. Voice and
@@ -49,9 +55,17 @@ compose_file="${dir}/compose.yaml"
 env_file="${dir}/fluxer.env"
 state_dir="/etc/kunguru/fluxer"
 admin_env="${state_dir}/admin.env"
-admin_user="kunguru_admin"
+api_key_env="${state_dir}/api-key.env"
+# The app's default admin account (ADMIN_USERNAME in server/db.ts) is also the
+# Fluxer instance's admin account: one Fluxer account per individual kunguru
+# user, no platform-only extra account.
+admin_user="kunguru"
+# Older revisions of this script created the admin as `kunguru_admin`; a
+# re-run renames it (Fluxer usernames cannot contain hyphens).
+legacy_admin_user="kunguru_admin"
 # API prefix as seen through the edge (nginx -> 127.0.0.1:FLUXER_PORT -> edge).
 api="/api/v1"
+api_base_url="http://127.0.0.1:${port}${api}"
 
 # --- Docker + compose ---
 if ! cmd_exists docker; then
@@ -161,6 +175,36 @@ except (urllib.error.URLError, OSError) as e:
 PY
 }
 
+# json_field EXPR: read JSON on stdin and print EXPR evaluated against `d`
+# (e.g. "d.get('token','')" or "d['users'][0]['id']"); prints "" on any error.
+json_field() {
+  python3 -c '
+import json, sys
+expr = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+    v = eval(expr, {"d": d, "next": next, "len": len})
+    print("" if v is None else v)
+except Exception:
+    print("")
+' "$1"
+}
+
+# login_as USER PASSWORD: print the session token (empty on failure).
+# /auth/login is captcha-gated, but the instance has captcha off; if it is ever
+# turned back on the call fails and the caller falls back to a reset link.
+login_as() {
+  fluxer_http POST "${api}/auth/login" \
+    "{\"login\":\"$1\",\"password\":\"$2\"}" 2>/dev/null | json_field "d.get('token','')"
+}
+
+# resolve_user_id USERNAME: print the Fluxer user id (empty when absent).
+resolve_user_id() {
+  # $1 username, $2 auth token (body is empty: GET)
+  fluxer_http GET "${api}/admin/users?resolve=$1" "" "$2" 2>/dev/null \
+    | json_field "(next((u['id'] for u in (d.get('users') or []) if u.get('username') == '$1'), ''))"
+}
+
 # Probe the discovery document (/.well-known/fluxer, proxied to the API by the
 # edge) and print shell assignments describing the setup state:
 #   configured       1 once the admin finished setup (the wizard is retired)
@@ -197,8 +241,30 @@ refresh_discovery() {
 }
 
 refresh_discovery
+
+# --- admin account state (shared by first-start and the converge pass) ---
+mkdir -p "$state_dir"
+chmod 0700 "$state_dir"
+admin_env_user=""
+admin_pw=""
+if [[ -f "$admin_env" ]]; then
+  admin_env_user="$(sed -n 's/^FLUXER_ADMIN_USERNAME=//p' "$admin_env" | tail -1)"
+  admin_pw="$(sed -n 's/^FLUXER_ADMIN_PASSWORD=//p' "$admin_env" | tail -1)"
+fi
+if [[ -z "$admin_pw" ]]; then
+  admin_pw="$(openssl rand -hex 16)"
+  ( umask 077; printf 'FLUXER_ADMIN_USERNAME=%s\nFLUXER_ADMIN_PASSWORD=%s\n' "$admin_user" "$admin_pw" > "$admin_env" )
+  chmod 0600 "$admin_env"
+fi
+
+# The password we hold belongs to whichever account admin.env names (the old
+# `kunguru_admin` on an instance bootstrapped before the rename).
+admin_login_user="${admin_env_user:-$admin_user}"
+admin_login_pw="$admin_pw"
+
+session=""
 if (( configured )); then
-  log "fluxer setup already configured (no-op)"
+  log "fluxer setup already configured (converge pass only)"
 else
   log "running first-start setup for ${domain}"
 
@@ -233,41 +299,22 @@ else
   # 2. Admin account via the operator socket (no captcha), then a password via
   #    its one-time reset link (/api/v1/auth/reset is not captcha-gated). The
   #    reset link is a query parameter: <base>/reset/?token=<token>.
-  mkdir -p "$state_dir"
-  chmod 0700 "$state_dir"
-  admin_pw=""
-  if [[ -f "$admin_env" ]]; then
-    admin_pw="$(sed -n 's/^FLUXER_ADMIN_PASSWORD=//p' "$admin_env" | tail -1)"
-  fi
-  if [[ -z "$admin_pw" ]]; then
-    admin_pw="$(openssl rand -hex 16)"
-    ( umask 077; printf 'FLUXER_ADMIN_USERNAME=%s\nFLUXER_ADMIN_PASSWORD=%s\n' "$admin_user" "$admin_pw" > "$admin_env" )
-    chmod 0600 "$admin_env"
-  fi
-
-  reset_url="$(compose_exec fluxerd users create "$admin_user" --admin 2>/dev/null | tail -1 | tr -d '\r\n' || true)"
+  reset_url="$(compose_exec fluxerd users create "$admin_login_user" --admin 2>/dev/null | tail -1 | tr -d '\r\n' || true)"
   if [[ -z "$reset_url" ]]; then
     # The account already exists (partial earlier run): mint a fresh reset link.
-    reset_url="$(compose_exec fluxerd users reset-link "$admin_user" 2>/dev/null | tail -1 | tr -d '\r\n' || true)"
+    reset_url="$(compose_exec fluxerd users reset-link "$admin_login_user" 2>/dev/null | tail -1 | tr -d '\r\n' || true)"
   fi
   reset_token="$(printf '%s' "$reset_url" | sed -n 's/.*[?&#]token=\([^&#]*\).*/\1/p')"
   if [[ -z "$reset_token" ]]; then
     # Never echo the link itself: it carries a one-time reset token.
     shown="$(printf '%s' "${reset_url:-<empty>}" | sed 's/token=[^&#]*/token=<redacted>/')"
-    fail "could not extract the reset token for ${admin_user} (got: ${shown})"
+    fail "could not extract the reset token for ${admin_login_user} (got: ${shown})"
   fi
-
   session="$(fluxer_http POST "${api}/auth/reset" \
-    "{\"token\":\"${reset_token}\",\"password\":\"${admin_pw}\"}" \
-    | python3 -c '
-import json, sys
-try:
-    print((json.load(sys.stdin) or {}).get("token", ""))
-except Exception:
-    print("")
-' || true)"
+    "{\"token\":\"${reset_token}\",\"password\":\"${admin_login_pw}\"}" \
+    | json_field "d.get('token','')" || true)"
   [[ -n "$session" ]] || fail "could not set the admin password via the reset link"
-  log "admin account ${admin_user} ready (password in ${admin_env})"
+  log "admin account ${admin_login_user} ready (password in ${admin_env})"
 
   # 3. Instance config: captcha off (registration is closed, so nothing to
   #    challenge), registration closed with no admin-issued URLs, direct
@@ -278,4 +325,84 @@ except Exception:
   log "instance config converged (captcha off, registration closed, DMs on, setup configured)"
 fi
 
-log "ensure-fluxer complete: https://${domain}/ (admin: ${admin_user}, password in ${admin_env})"
+# ---------------------------------------------------------------------------
+# Converge (idempotent; runs on every pass): the admin account is the kunguru
+# user, and the app holds a full-capability admin API key.
+#
+# The bootstrap does NOT own the admin password after first start: the app
+# adopts the `kunguru` Fluxer account and pushes the shared kunguru password
+# into it, so admin.env's password goes stale by design. A re-run therefore
+# never resets that password — a failed sign-in with the stored value is
+# expected and only matters when the API key has to be minted.
+# ---------------------------------------------------------------------------
+if [[ -z "$session" ]]; then
+  session="$(login_as "$admin_login_user" "$admin_login_pw" || true)"
+fi
+if [[ -z "$session" ]]; then
+  # No password login: either the account does not exist (fresh volume with a
+  # stale admin.env) or it exists and the app changed its password. Only the
+  # API key needs a session, so skip everything else when it is already there.
+  if [[ -f "$api_key_env" ]] && grep -q '^FLUXER_API_KEY=.' "$api_key_env" 2>/dev/null; then
+    log "could not sign in as ${admin_login_user} with the stored bootstrap password (expected once the app manages it); ${api_key_env} is present, nothing to do"
+    log "ensure-fluxer complete: https://${domain}/ (admin: ${admin_user}, app key in ${api_key_env})"
+    exit 0
+  fi
+  # The app key has to be minted, which needs an admin session. Try to CREATE
+  # the admin over the operator socket: that only succeeds when the account is
+  # actually absent (a fresh volume with a stale admin.env, where creating the
+  # admin is right). If it fails the account exists with a password the app
+  # manages — never clobber it, fail loudly instead.
+  reset_url="$(compose_exec fluxerd users create "$admin_user" --admin 2>/dev/null | tail -1 | tr -d '\r\n' || true)"
+  if [[ -z "$reset_url" || "$reset_url" != *"token="* ]]; then
+    fail "cannot sign in as ${admin_user} and the account already exists (the app manages this account's password, so the bootstrap will not reset it); to mint the app's API key set the password via the operator socket (docker compose exec fluxer fluxerd users reset-link ${admin_user}) or restore ${api_key_env} from the app env, then re-run"
+  fi
+  reset_token="$(printf '%s' "$reset_url" | sed -n 's/.*[?&#]token=\([^&#]*\).*/\1/p')"
+  session="$(fluxer_http POST "${api}/auth/reset" \
+    "{\"token\":\"${reset_token}\",\"password\":\"${admin_login_pw}\"}" \
+    | json_field "d.get('token','')" || true)"
+  [[ -n "$session" ]] || fail "could not set the admin password via the reset link"
+  ( umask 077; printf 'FLUXER_ADMIN_USERNAME=%s\nFLUXER_ADMIN_PASSWORD=%s\n' "$admin_user" "$admin_login_pw" > "$admin_env" )
+  chmod 0600 "$admin_env"
+  admin_env_user="$admin_user"
+  admin_login_user="$admin_user"
+  log "created the missing admin account ${admin_user} (password in ${admin_env})"
+fi
+
+# Rename the legacy `kunguru_admin` account to `kunguru` (one Fluxer account per
+# kunguru user: the admin account IS the kunguru user). Only reachable with a
+# session: the legacy name is what admin.env recorded before the rename.
+if [[ "$admin_login_user" != "$admin_user" ]]; then
+  legacy_id="$(resolve_user_id "$admin_login_user" "$session")"
+  target_id="$(resolve_user_id "$admin_user" "$session")"
+  if [[ -n "$legacy_id" && -z "$target_id" ]]; then
+    fluxer_http PATCH "${api}/admin/users/${legacy_id}/username" \
+      "{\"username\":\"${admin_user}\"}" "$session" >/dev/null \
+      || fail "could not rename the legacy admin account ${admin_login_user} to ${admin_user}"
+    log "renamed legacy admin ${admin_login_user} -> ${admin_user}"
+    ( umask 077; printf 'FLUXER_ADMIN_USERNAME=%s\nFLUXER_ADMIN_PASSWORD=%s\n' "$admin_user" "$admin_login_pw" > "$admin_env" )
+    chmod 0600 "$admin_env"
+    admin_env_user="$admin_user"
+    admin_login_user="$admin_user"
+  else
+    # Both names exist (or neither resolved): the rename is ambiguous. Never
+    # guess — leave both accounts alone and say so.
+    log "WARNING: admin.env names '${admin_login_user}' and both '${admin_login_user}' (id ${legacy_id:-none}) and '${admin_user}' (id ${target_id:-none}) exist in Fluxer; not renaming — reconcile the admin account by hand"
+  fi
+fi
+
+# The full-capability admin API key the app uses (minted once; the secret is
+# shown only at creation, so it lives in api-key.env).
+if [[ -f "$api_key_env" ]] && grep -q '^FLUXER_API_KEY=.' "$api_key_env" 2>/dev/null; then
+  log "fluxer admin API key already present (${api_key_env})"
+else
+  key_json="$(fluxer_http POST "${api}/admin/api-keys" \
+    '{"name":"kunguru-users","acls":["*"]}' "$session")" \
+    || fail "could not mint the admin API key for the app"
+  api_key="$(printf '%s' "$key_json" | json_field "d.get('key','')")"
+  [[ -n "$api_key" ]] || fail "the admin API key response had no key: ${key_json}"
+  ( umask 077; printf 'FLUXER_API_KEY=%s\nFLUXER_API_URL=%s\n' "$api_key" "$api_base_url" > "$api_key_env" )
+  chmod 0600 "$api_key_env"
+  log "minted the app's full-capability admin API key (${api_key_env})"
+fi
+
+log "ensure-fluxer complete: https://${domain}/ (admin: ${admin_user}, password in ${admin_env}, app key in ${api_key_env})"

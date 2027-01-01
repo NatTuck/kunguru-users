@@ -10,6 +10,7 @@ import AdminGroupsPage from "./AdminGroupsPage";
 import GroupsPage from "./GroupsPage";
 import UsersPage from "./UsersPage";
 import XmppSetup from "./XmppSetup";
+import FluxerSetup from "./FluxerSetup";
 
 export default function App() {
   const initialize = useAuthStore((s) => s.initialize);
@@ -40,6 +41,7 @@ export default function App() {
         <Route path="/" element={<Account />} />
         <Route path="/groups" element={<GroupsPage />} />
         <Route path="/xmpp" element={<XmppSetup />} />
+        <Route path="/fluxer" element={<FluxerSetup />} />
         <Route
           path="/admin/groups"
           element={

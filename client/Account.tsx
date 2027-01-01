@@ -35,6 +35,13 @@ export default function Account() {
             to="/xmpp"
           />
         )}
+        {config?.fluxerDomain && (
+          <ToolCard
+            title="Fluxer"
+            description="Chat on the Fluxer server with your kunguru username and password."
+            to="/fluxer"
+          />
+        )}
       </div>
 
       <h2 className="mt-10 mb-4 text-2xl font-semibold tracking-tight">Your apps</h2>

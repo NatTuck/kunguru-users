@@ -71,15 +71,18 @@ import {
   startGroupAgent,
   startGroupAgentServices,
   stopGroupAgentServices,
-  syncSnikketPassword,
+  syncPlatformPasswords,
+  terminateFluxerSessions,
   applyUserModel,
   type GroupProvisionResult,
   type ProvisionResult,
 } from "./provision";
 import {
   LABEL_RULE,
+  USERNAME_RULE,
   appDevHost,
   appHost,
+  isProvisionableGroupName,
   isProvisionableSiteLabel,
   isProvisionableUsername,
   servicePort,
@@ -389,19 +392,19 @@ api.post("/auth/password", requireAuth, async (req, res) => {
     return;
   }
 
-  // Push to Snikket first (when the user has an XMPP account) so the web and
-  // XMPP passwords never drift; abort the change if the sync fails.
+  // Push to the messaging platforms (Snikket and/or Fluxer) first so the web
+  // and chat passwords never drift; abort the change if the sync fails.
   let provisioning: unknown = null;
   if (getAccountForUser(db, userId)) {
     try {
-      const result = await syncSnikketPassword({
+      const result = await syncPlatformPasswords({
         user: { id: userId, username },
         password: newPassword,
         createdBy: userId,
       });
       if (result.status !== "succeeded") {
         res.status(502).json({
-          error: "could not update your XMPP password; your password was not changed",
+          error: "could not update your messaging password; your password was not changed",
           failedStep: result.failedStep,
           jobId: result.jobId,
         });
@@ -410,8 +413,8 @@ api.post("/auth/password", requireAuth, async (req, res) => {
       provisioning = toProvisionView(result);
     } catch (err) {
       res.status(502).json({
-        error: "could not update your XMPP password; your password was not changed",
-        message: err instanceof Error ? err.message : "snikket sync failed",
+        error: "could not update your messaging password; your password was not changed",
+        message: err instanceof Error ? err.message : "messaging password sync failed",
       });
       return;
     }
@@ -510,7 +513,7 @@ api.post("/users", requireAuth, requireAdmin, async (req, res) => {
     hostId?: unknown;
   };
   if (!isValidUsername(username)) {
-    res.status(400).json({ error: `invalid username: ${LABEL_RULE}` });
+    res.status(400).json({ error: `invalid username: ${USERNAME_RULE}` });
     return;
   }
   const targetRole: Role = isRole(role) ? role : "user";
@@ -652,25 +655,46 @@ api.post("/users/:id/disable", requireAuth, requireAdmin, async (req, res) => {
 
   setUserEnabled(db, id, false);
 
-  // Keep the Snikket account (identity/affiliation) but neutralize it by
-  // randomizing its password, and cut the user's Hermes agent off: revoke its
-  // gateway key and stop its gateway. The random value is never shown or
+  // Keep the messaging accounts (identity/affiliation) but neutralize them by
+  // randomizing their passwords, and cut the user's Hermes agent off: revoke
+  // its gateway key and stop its gateway. The random value is never shown or
   // stored.
-  let provisioning: unknown = null;
+  let provisioning: { ok: boolean; [key: string]: unknown } | null = null;
+  const noteProvisionFailure = (message: string): void => {
+    // Merge rather than overwrite: several independent steps can fail and the
+    // response must keep every message.
+    if (provisioning === null) {
+      provisioning = { ok: false, message };
+      return;
+    }
+    provisioning.ok = false;
+    const prev = typeof provisioning.message === "string" ? provisioning.message : "";
+    provisioning.message = prev ? `${prev}; ${message}` : message;
+  };
   const account = getAccountForUser(db, id);
   if (account) {
     try {
-      const result = await syncSnikketPassword({
+      const result = await syncPlatformPasswords({
         user: { id: target.id, username: target.username },
         password: generatePassword(),
         createdBy: currentUserId(res) ?? null,
       });
-      provisioning = toProvisionView(result);
+      provisioning = toProvisionView(result) as { ok: boolean; [key: string]: unknown };
     } catch (err) {
-      provisioning = {
-        ok: false,
-        message: err instanceof Error ? err.message : "failed to randomize snikket password",
-      };
+      noteProvisionFailure(
+        err instanceof Error ? err.message : "failed to randomize messaging password",
+      );
+    }
+    // Drop any live Fluxer sessions (the randomized password blocks new ones).
+    // Best-effort: the account is already disabled and its password changed,
+    // so a Fluxer hiccup here is logged, not reported as a failed disable.
+    const terminated = await terminateFluxerSessions({
+      user: { id: target.id, username: target.username },
+    });
+    if (!terminated.ok) {
+      console.warn(
+        `disable ${target.username}: could not terminate fluxer sessions: ${terminated.error ?? "unknown error"}`,
+      );
     }
     try {
       await deactivateUserAccess({
@@ -678,10 +702,9 @@ api.post("/users/:id/disable", requireAuth, requireAdmin, async (req, res) => {
         createdBy: currentUserId(res) ?? null,
       });
     } catch (err) {
-      provisioning = {
-        ok: false,
-        message: err instanceof Error ? err.message : "failed to stop hermes / deactivate llm key",
-      };
+      noteProvisionFailure(
+        err instanceof Error ? err.message : "failed to stop hermes / deactivate llm key",
+      );
     }
   }
 
@@ -930,7 +953,7 @@ api.post("/users/:id/reset-password", requireAuth, requireAdmin, async (req, res
   const account = getAccountForUser(db, id);
   if (account) {
     try {
-      const result = await syncSnikketPassword({
+      const result = await syncPlatformPasswords({
         user: { id: target.id, username: target.username },
         password,
         createdBy: currentUserId(res) ?? null,
@@ -939,7 +962,7 @@ api.post("/users/:id/reset-password", requireAuth, requireAdmin, async (req, res
     } catch (err) {
       provisioning = {
         ok: false,
-        message: err instanceof Error ? err.message : "snikket password sync failed",
+        message: err instanceof Error ? err.message : "messaging password sync failed",
       };
     }
   }
@@ -1860,7 +1883,7 @@ api.post("/agent/groups", agentAuth, async (req, res) => {
     return;
   }
   const { name } = (req.body ?? {}) as { name?: unknown };
-  if (!isProvisionableUsername(name)) {
+  if (!isProvisionableGroupName(name)) {
     res.status(400).json({ error: `invalid group name: ${LABEL_RULE}` });
     return;
   }
@@ -2072,7 +2095,7 @@ api.post("/groups", requireAuth, async (req, res) => {
     owner?: unknown;
     hostId?: unknown;
   };
-  if (!isProvisionableUsername(name)) {
+  if (!isProvisionableGroupName(name)) {
     res.status(400).json({ error: `invalid group name: ${LABEL_RULE}` });
     return;
   }
