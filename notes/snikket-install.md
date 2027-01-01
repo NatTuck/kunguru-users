@@ -52,3 +52,11 @@ to be recreated.
 
 Note: `docker ps` shows these containers as `Up` regardless — it does not
 reflect a missing listener, so check `ss`/`c2s:show()`, not the container state.
+
+## Password sync
+
+A user's kunguru password is also their XMPP (Snikket) password. Explicit
+changes push it synchronously (`/auth/password`, reset-password, enable, and
+disable randomizes it). A missing or stale push is caught up lazily on the
+user's next login — see "Lazy external-password sync" in `notes/deploy.md` and
+`notes/fluxer.md` (the `password_sync` markers, `pnpm password-sync`).

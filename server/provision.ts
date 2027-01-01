@@ -26,10 +26,12 @@ import {
   setAccountAgentTokenHash,
   setAccountModel,
   setAccountStatus,
+  setPasswordSync,
   upsertFluxerAccount,
   type Account,
   type Host,
   type JobStatus,
+  type SyncPlatform,
   type User,
 } from "./db";
 import {
@@ -218,6 +220,11 @@ interface RunJobOpts {
   // Force the tenant Snikket step to (re)set the password even when the account
   // already exists (explicit reset / enable after disable randomized it).
   forceTenantPassword?: boolean;
+  // The sha256 (hex) of the kunguru password in `password`, when the caller
+  // knows it. Any step that actually pushes a password records it in the
+  // password_sync markers (so a lazy login sync knows the platform is in sync).
+  // Omitted when the run carries no password (a repair converges without one).
+  passwordHash?: string;
   createdBy: number | null;
   profile: string;
   jobHostId: number;
@@ -286,7 +293,7 @@ async function runFluxerStep(
   user: Pick<User, "id" | "username">,
   password: string | undefined,
   forcePassword: boolean,
-): Promise<string> {
+): Promise<{ output: string; passwordSet: boolean }> {
   const lines: string[] = [];
   let mapped = getFluxerAccount(db, user.id);
   let account = mapped
@@ -339,8 +346,10 @@ async function runFluxerStep(
 
   const setPassword =
     stepName === "fluxer-password" || created || forcePassword;
+  let passwordSet = false;
   if (setPassword && password) {
     await fluxerSetPassword(account.id, password);
+    passwordSet = true;
     lines.push(`fluxer password set for ${account.username}`);
   } else if (created && !password) {
     // A repair run carries no password (the app only stores a hash). The
@@ -354,7 +363,7 @@ async function runFluxerStep(
   } else {
     lines.push("fluxer password left unchanged");
   }
-  return lines.join("\n");
+  return { output: lines.join("\n"), passwordSet };
 }
 
 async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
@@ -380,6 +389,16 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
   let status: JobStatus = "succeeded";
   let failedStep: string | undefined;
 
+  // Record a password_sync marker for a step that actually pushed the shared
+  // password to a platform (so the lazy on-login sync knows it is in sync).
+  // The hash is the one matching the plaintext in this run, passed by the
+  // caller (`opts.passwordHash`): /auth/password computes the new hash before
+  // the sync so the marker always matches what was pushed.
+  const markPushed = (platform: "snikket" | "fluxer"): void => {
+    if (!opts.passwordHash) return;
+    setPasswordSync(db, user.id, platform, opts.passwordHash);
+  };
+
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
     const stepRow = stepRows[i];
@@ -389,13 +408,15 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
     try {
       if (s.def.name === "fluxer-account" || s.def.name === "fluxer-password") {
         // In-process: the Fluxer admin API is HTTP on loopback.
-        output = await runFluxerStep(
+        const res = await runFluxerStep(
           db,
           s.def.name,
           user,
           password,
           Boolean(opts.forceTenantPassword),
         );
+        output = res.output;
+        if (res.passwordSet) markPushed("fluxer");
         finishJobStep(db, stepRow.id, "succeeded", 0, output);
         continue;
       }
@@ -525,6 +546,20 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
       exitCode = res.exitCode ?? 1;
       output = res.output;
       ok = res.exitCode === 0;
+      if (ok && s.def.name === "snikket-password" && password) {
+        // The password-sync step always sets the password (SNIKKET_ACCOUNT_FORCE
+        // is 1 for it), so a successful run means the platform is in sync.
+        markPushed("snikket");
+      } else if (
+        ok &&
+        s.def.name === "snikket-account" &&
+        password &&
+        (opts.forceTenantPassword || /\bcreated\b|password updated/.test(output))
+      ) {
+        // The tenant step only sets the password when the account is created
+        // or forced; its log says which happened.
+        markPushed("snikket");
+      }
     } catch (err) {
       exitCode = 1;
       output = err instanceof Error ? err.message : String(err);
@@ -597,6 +632,9 @@ export function startStandardAccountProvision(opts: {
   createdBy: number | null;
   password?: string;
   forceTenantPassword?: boolean;
+  // sha256 of `password` (see RunJobOpts.passwordHash); create/enable pass it
+  // so the standard-account run records the password_sync markers.
+  passwordHash?: string;
 }): { jobId: number } {
   if (inFlight.has(opts.user.id)) {
     throw new Error("a provisioning run is already in progress for this user");
@@ -619,6 +657,7 @@ export function startStandardAccountProvision(opts: {
     user: opts.user,
     password: opts.password,
     forceTenantPassword: opts.forceTenantPassword,
+    passwordHash: opts.passwordHash,
     createdBy: opts.createdBy,
     target,
     accountId: account.id,
@@ -875,6 +914,7 @@ async function runStandardAccountProvision(opts: {
   user: Pick<User, "id" | "username">;
   password?: string;
   forceTenantPassword?: boolean;
+  passwordHash?: string;
   createdBy: number | null;
   target: Host;
   accountId: number;
@@ -896,6 +936,7 @@ async function runStandardAccountProvision(opts: {
       user: opts.user,
       password: opts.password,
       forceTenantPassword: opts.forceTenantPassword,
+      passwordHash: opts.passwordHash,
       createdBy: opts.createdBy,
       profile: STANDARD_ACCOUNT_PROFILE,
       jobHostId: opts.target.id,
@@ -1332,13 +1373,29 @@ export async function syncPlatformPasswords(opts: {
   user: Pick<User, "id" | "username">;
   password: string;
   createdBy: number | null;
+  // The hash matching `password` (users.password_hash, or the hash about to be
+  // stored); when given, each platform step that actually sets the password
+  // records it in the password_sync markers (see server/password-sync.ts).
+  // Omitted means "do not touch the markers" (e.g. disable, which randomizes).
+  passwordHash?: string;
+  // Restrict the run to these platforms (the lazy on-login sync pushes only
+  // the platforms that are actually stale). Omitted = every enabled platform.
+  onlyPlatforms?: SyncPlatform[];
 }): Promise<ProvisionResult> {
   if (!XMPP_DOMAIN && !FLUXER_DOMAIN) return { jobId: 0, status: "succeeded" };
   const db = getDb();
   const host = XMPP_DOMAIN ? snikketHost(db) : fluxerHost(db);
-  const steps: StepRuntime[] = platformSteps(PROFILES[PASSWORD_SYNC_PROFILE]).map(
-    (def) => ({ def, host: hostForTarget(db, def.target, host) }),
-  );
+  const wanted = opts.onlyPlatforms
+    ? new Set<"snikket-password" | "fluxer-password">(
+        opts.onlyPlatforms.map((p) =>
+          p === "snikket" ? "snikket-password" : "fluxer-password",
+        ),
+      )
+    : null;
+  const steps: StepRuntime[] = platformSteps(PROFILES[PASSWORD_SYNC_PROFILE])
+    .filter((def) => !wanted || wanted.has(def.name as "snikket-password" | "fluxer-password"))
+    .map((def) => ({ def, host: hostForTarget(db, def.target, host) }));
+  if (steps.length === 0) return { jobId: 0, status: "succeeded" };
   return runJob({ ...opts, profile: PASSWORD_SYNC_PROFILE, jobHostId: host.id, steps });
 }
 

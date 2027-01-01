@@ -99,6 +99,19 @@ preserves operator entries (e.g. `kunguru-app`). Check the gateway side with
 `scripts/olla/apply-config.sh --ssh <gateway> --check` (see
 `notes/llm-gateway.md`).
 
+### 3b. Lazy external-password sync
+
+A user's kunguru password is shared with their messaging identities (Snikket and
+Fluxer). Explicit changes push it synchronously (`/auth/password`,
+reset-password, enable); anything that slipped through — an identity created by
+a repair or a reconcile, a platform added later — is filled in on the user's
+next **login**, which pushes the password to any platform whose `password_sync`
+marker is missing or stale (awaited, at most 5 s, never failing the login).
+`pnpm password-sync` reports each user/platform as `in sync`, `needs sync` or
+`no identity` (dry run, exits 1 on drift); `pnpm password-sync --forget
+[username]` drops the markers so the next login re-pushes. See
+`notes/fluxer.md` for the marker table and the Fluxer `has_password` probe.
+
 ### One-host instances
 
 Use a single host row with `sshTarget: "localhost"` and point `gatewayHost` and

@@ -392,6 +392,12 @@ api.post("/auth/password", requireAuth, async (req, res) => {
     return;
   }
 
+  // Compute the new hash first: the sync records password_sync markers keyed by
+  // the hash matching the plaintext it pushed, so the marker is already right
+  // when the hash is stored (the sync still runs BEFORE the hash update, so a
+  // failed sync leaves the old password in place and the markers untouched).
+  const newHash = await hashPassword(newPassword);
+
   // Push to the messaging platforms (Snikket and/or Fluxer) first so the web
   // and chat passwords never drift; abort the change if the sync fails.
   let provisioning: unknown = null;
@@ -400,6 +406,7 @@ api.post("/auth/password", requireAuth, async (req, res) => {
       const result = await syncPlatformPasswords({
         user: { id: userId, username },
         password: newPassword,
+        passwordHash: newHash,
         createdBy: userId,
       });
       if (result.status !== "succeeded") {
@@ -420,7 +427,7 @@ api.post("/auth/password", requireAuth, async (req, res) => {
     }
   }
 
-  updateUserPasswordHash(db, userId, await hashPassword(newPassword));
+  updateUserPasswordHash(db, userId, newHash);
   deleteSessionsForUser(db, userId, session.tokenHash);
   pwThrottle.clear(userId);
   res.json({ ok: true, provisioning });
@@ -565,6 +572,7 @@ api.post("/users", requireAuth, requireAdmin, async (req, res) => {
         user: { id: user.id, username: user.username },
         hostId: targetHostId,
         password,
+        passwordHash: hash,
         // Create sets a fresh shared password; force it so web and XMPP cannot
         // drift even if a Snikket account with this name somehow already exists.
         forceTenantPassword: true,
@@ -740,7 +748,8 @@ api.post("/users/:id/enable", requireAuth, requireAdmin, async (req, res) => {
   }
 
   const password = generatePassword();
-  updateUserPasswordHash(db, id, await hashPassword(password));
+  const passwordHash = await hashPassword(password);
+  updateUserPasswordHash(db, id, passwordHash);
   setUserEnabled(db, id, true);
 
   let jobId: number | null = null;
@@ -752,6 +761,7 @@ api.post("/users/:id/enable", requireAuth, requireAdmin, async (req, res) => {
         user: { id: target.id, username: target.username },
         hostId: account.host_id,
         password,
+        passwordHash,
         // Disable randomized the XMPP credential, so enable must re-set it.
         forceTenantPassword: true,
         createdBy: currentUserId(res) ?? null,
@@ -956,6 +966,7 @@ api.post("/users/:id/reset-password", requireAuth, requireAdmin, async (req, res
       const result = await syncPlatformPasswords({
         user: { id: target.id, username: target.username },
         password,
+        passwordHash: hash,
         createdBy: currentUserId(res) ?? null,
       });
       provisioning = toProvisionView(result);

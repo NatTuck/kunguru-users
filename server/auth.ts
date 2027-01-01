@@ -13,6 +13,7 @@ import {
   type PublicUser,
 } from "./db";
 import { BASE_DOMAIN, COOKIE_DOMAIN, PRIVATE_DOMAIN } from "./inventory";
+import { syncPasswordForUser } from "./password-sync";
 
 export const SESSION_COOKIE = "kunguru_sid";
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -182,7 +183,59 @@ export async function loginHandler(
   const tokenHash = sha256(token);
   insertSession(db, tokenHash, user.id, Date.now() + SESSION_TTL_MS);
   setSessionCookie(res, token);
+
+  // Lazy external-password sync: the shared password may never have been
+  // pushed to the user's messaging identities (an account created by a repair
+  // or a reconcile, or a platform added after the password was set). We have
+  // the plaintext right here, so push it now — awaited, bounded, and never
+  // failing the login. Explicit changes/resets already push synchronously and
+  // write the markers, so the common case is a cheap in-memory/DB check.
+  await lazyPasswordSync(user.id, username, password, user.password_hash);
+
   res.json({ user: toPublic(user), redirectTo: sanitizeNext(next, BASE_DOMAIN) });
+}
+
+/** How long a login may wait for the lazy password push before answering. */
+export const LAZY_PASSWORD_SYNC_TIMEOUT_MS = 5000;
+
+/**
+ * Push the shared password to any external identity whose password_sync marker
+ * is missing or stale. Bounded by LAZY_PASSWORD_SYNC_TIMEOUT_MS and never
+ * throws: the login must succeed even if the push is slow or the platform is
+ * down (the marker stays unwritten, so the next login retries).
+ */
+async function lazyPasswordSync(
+  userId: number,
+  username: string,
+  password: string,
+  passwordHash: string,
+): Promise<void> {
+  try {
+    const db = getDb();
+    const run = syncPasswordForUser(db, { id: userId, username }, password, passwordHash);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), LAZY_PASSWORD_SYNC_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    const outcome = await Promise.race([run, timeout]);
+    if (timer) clearTimeout(timer);
+    if (outcome === "timeout") {
+      console.warn(
+        `lazy password sync for ${username} timed out after ${LAZY_PASSWORD_SYNC_TIMEOUT_MS}ms; it will retry on the next login`,
+      );
+      return;
+    }
+    if (!outcome.skipped && (outcome.failed.length > 0 || outcome.error)) {
+      console.warn(
+        `lazy password sync for ${username} failed (${outcome.failed.join(", ") || "unknown"}): ${outcome.error ?? "unknown error"}`,
+      );
+    }
+  } catch (err) {
+    console.warn(
+      `lazy password sync for ${username} failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 /**

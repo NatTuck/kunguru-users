@@ -211,6 +211,19 @@ export const SCHEMA = `
     fluxer_username TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
+  -- Lazy external-password sync bookkeeping: for each (user, platform) the
+  -- sha256 of the kunguru password last pushed to that platform's account.
+  -- A missing row or a hash that differs from users.password_hash means the
+  -- platform is out of step with the app and the next login (or an explicit
+  -- change/reset) re-pushes the shared password. See server/password-sync.ts.
+  CREATE TABLE IF NOT EXISTS password_sync (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL,
+    synced_hash TEXT NOT NULL,
+    synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, platform)
+  );
 `;
 
 export function openDb(): Database.Database {
@@ -1175,6 +1188,73 @@ export function listFluxerAccounts(db: Database.Database): FluxerAccountRow[] {
   return db
     .prepare("SELECT * FROM fluxer_accounts ORDER BY user_id ASC")
     .all() as FluxerAccountRow[];
+}
+
+// --- Lazy external-password sync markers ---
+//
+// `synced_hash` is the sha256 (hex) of the kunguru password last pushed to that
+// platform's account for the user. A row that matches users.password_hash means
+// the platform is in sync; a missing row or a different hash means the platform
+// is stale and the shared password must be pushed again.
+
+export type SyncPlatform = "snikket" | "fluxer";
+
+export interface PasswordSyncRow {
+  user_id: number;
+  platform: SyncPlatform;
+  synced_hash: string;
+  synced_at: string;
+}
+
+export function getPasswordSync(
+  db: Database.Database,
+  userId: number,
+  platform: SyncPlatform,
+): { synced_hash: string; synced_at: string } | undefined {
+  return db
+    .prepare(
+      "SELECT synced_hash, synced_at FROM password_sync WHERE user_id = ? AND platform = ?",
+    )
+    .get(userId, platform) as
+    | { synced_hash: string; synced_at: string }
+    | undefined;
+}
+
+export function setPasswordSync(
+  db: Database.Database,
+  userId: number,
+  platform: SyncPlatform,
+  hash: string,
+): void {
+  db.prepare(
+    `INSERT INTO password_sync (user_id, platform, synced_hash, synced_at)
+     VALUES (?, ?, ?, datetime('now'))
+     ON CONFLICT(user_id, platform) DO UPDATE SET
+       synced_hash = excluded.synced_hash,
+       synced_at = excluded.synced_at`,
+  ).run(userId, platform, hash);
+}
+
+export function deletePasswordSync(
+  db: Database.Database,
+  userId: number,
+  platform?: SyncPlatform,
+): void {
+  if (platform) {
+    db.prepare(
+      "DELETE FROM password_sync WHERE user_id = ? AND platform = ?",
+    ).run(userId, platform);
+  } else {
+    db.prepare("DELETE FROM password_sync WHERE user_id = ?").run(userId);
+  }
+}
+
+export function listPasswordSync(db: Database.Database): PasswordSyncRow[] {
+  return db
+    .prepare(
+      "SELECT user_id, platform, synced_hash, synced_at FROM password_sync ORDER BY user_id ASC, platform ASC",
+    )
+    .all() as PasswordSyncRow[];
 }
 
 // --- Static sites (owner-scoped: a user or a group) ---

@@ -38,6 +38,8 @@ export interface FluxerUser {
   acls?: string[];
   /** True when the account has a deletion scheduled (pending_deletion_at set). */
   pendingDeletion?: boolean;
+  /** Whether the account has a password set (only populated by the lookups). */
+  hasPassword?: boolean;
 }
 
 /**
@@ -117,6 +119,7 @@ interface FluxerAdminUser {
   acls?: string[];
   pending_deletion_at?: string | null;
   deletion_reason_code?: number | null;
+  has_password?: boolean;
 }
 
 function toFluxerUser(u: FluxerAdminUser): FluxerUser {
@@ -125,6 +128,7 @@ function toFluxerUser(u: FluxerAdminUser): FluxerUser {
     username: u.username,
     acls: Array.isArray(u.acls) ? u.acls : undefined,
     pendingDeletion: Boolean(u.pending_deletion_at),
+    hasPassword: typeof u.has_password === "boolean" ? u.has_password : undefined,
   };
 }
 
@@ -149,9 +153,24 @@ export async function fluxerFindUserByUsername(
     throw err;
   }
   const hit = (data.users ?? []).find((u) => u.username === username);
-  return hit
-    ? { id: String(hit.id), username: hit.username }
-    : null;
+  return hit ? toFluxerUser(hit) : null;
+}
+
+/**
+ * Look up a Fluxer user by id (`GET /admin/users/:id`). Returns null for a 404
+ * (no such account) and rethrows every other failure, like the username lookup.
+ */
+export async function fluxerGetUserById(id: string): Promise<FluxerUser | null> {
+  try {
+    const data = await fluxerRequest<{ user?: FluxerAdminUser }>(
+      "GET",
+      `/admin/users/${encodeURIComponent(id)}`,
+    );
+    return data.user ? toFluxerUser(data.user) : null;
+  } catch (err) {
+    if (err instanceof FluxerApiError && err.status === 404) return null;
+    throw err;
+  }
 }
 
 /** Every Fluxer account (paged). Used by the reconcile script. */

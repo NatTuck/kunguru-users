@@ -184,14 +184,28 @@ account — no separate "link" action.
   the next fleet repair.
 - **An account created by a repair (or by `fluxer-reconcile --apply`) has no
   password**: the app stores only a password hash, so it cannot push the
-  existing shared password. The step logs that and an admin should
-  reset-password (or the user changes their password, which syncs it) to set
-  it — until then that Fluxer account cannot be signed in to.
+  existing shared password. The step logs that and the account gets its shared
+  password on the user's next login (the lazy sync below; the `has_password`
+  probe sees the gap) — or immediately when an admin resets the password or
+  the user changes theirs. Until then that Fluxer account cannot be signed in
+  to.
 - Password sync: `fluxer-password` in the `password-sync` profile runs at the
   same three call sites as XMPP — self-service `/auth/password` (aborts the
   change if the sync fails), admin reset-password, and disable (randomizes the
   password and terminates the Fluxer sessions). Enable forces the new shared
   password.
+- Lazy password sync: the `password_sync` table records, per (user, platform),
+  the sha256 of the kunguru password last pushed there. A marker that is
+  missing or differs from `users.password_hash` means that platform is stale,
+  and the user's next **login** pushes the shared password again (awaited, at
+  most 5 s, never failing the login; markers are written only for the steps
+  that actually set a password). For Fluxer the login also probes the account's
+  `has_password` flag (one admin API GET) and fills the gap when the marker
+  says in sync but the account has no password. Explicit changes and resets
+  still push synchronously and record the markers themselves. `pnpm
+  password-sync` reports each user/platform as `in sync`, `needs sync` or `no
+  identity` (dry run, exits 1 on drift); `pnpm password-sync --forget
+  [username]` drops the markers so the next login re-pushes.
 - Reconcile: `pnpm fluxer-reconcile` (dry run by default) reports owners missing
   a Fluxer account, mapped rows whose Fluxer user is gone, and **extras** (Fluxer
   accounts with no kunguru owner). The admin account (`kunguru`, or any account
