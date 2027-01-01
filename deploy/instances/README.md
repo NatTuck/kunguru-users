@@ -1,10 +1,10 @@
 # Instance configs
 
-Each `<name>.json` is a deployment identity (domain, XMPP domain, host list,
-LLM gateway endpoint). Select one with `KUNGURU_INSTANCE=<name>`; there are no
-built-in defaults, and a missing file or field refuses to start. No secrets live
-here — they stay in the host's env file (the Olla app key) and in the gateway's
-keys file.
+Each `<name>.json` is a deployment identity (domain, host list, LLM gateway
+endpoint, and the optional `snikket` / `fluxer` platform blocks — see below).
+Select one with `KUNGURU_INSTANCE=<name>`; there are no built-in defaults, and a
+missing file or field refuses to start. No secrets live here — they stay in the
+host's env file (the Olla app key) and in the gateway's keys file.
 
 | File | Topology |
 |---|---|
@@ -18,8 +18,34 @@ deployment. Install `deploy/kunguru-users.tmpfiles` first (see `notes/deploy.md`
 §4a).
 
 A single-host config may omit `gatewayWgIp`; it is required as soon as a host is
-not `sshTarget: "localhost"`. `gatewayHost` and `snikketHost` must name a host
-in `hosts`. See `notes/topology.md`.
+not `sshTarget: "localhost"`. `gatewayHost` and each platform block's `host`
+must name a host in `hosts`. See `notes/topology.md`.
+
+## Platform blocks (`snikket`, `fluxer`)
+
+Both are optional and have the same shape:
+
+```jsonc
+"snikket": { "host": "drongo", "domain": "chat.kunguru.net" },     // XMPP (Snikket)
+"fluxer":  { "host": "drongo", "domain": "fluxer.kunguru.net" }    // Fluxer
+```
+
+- **Absent block = that platform is disabled** for the deployment: bootstrap
+  skips its step, its nginx vhost is not written, and provisioning skips its
+  steps.
+- Both `host` and `domain` are required inside a block.
+- `host` must name a host in `hosts` **and be the gateway host**: the platform's
+  nginx vhost is rendered on the gateway (see `notes/fluxer.md` and
+  `notes/snikket-install.md`).
+- The old flat keys `snikketHost` / `xmppDomain` were replaced by the `snikket`
+  block; a config that still has them is refused at startup with a message
+  naming the block.
+- Bootstrap picks the instance by `INSTANCE=<name>` in `group.conf` (or
+  `--instance <name>`; required, no default), and runs the `snikket`/`fluxer`
+  steps only when the corresponding block is present. The Fluxer operational
+  knobs (`FLUXER_VERSION`, `FLUXER_LIVEKIT_NODE_IP`,
+  `FLUXER_BACKUP_SCHEDULE/KEEP/HOUR`) stay in `group.conf`; the secret-free
+  desired config is tracked at `fluxer/<instance>/` (like `olla/`).
 
 ## `llm` block (Olla gateway)
 

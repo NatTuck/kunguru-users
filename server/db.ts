@@ -76,6 +76,13 @@ export interface Account {
   agent_token_hash: string | null;
 }
 
+export interface FluxerAccountRow {
+  user_id: number;
+  fluxer_user_id: string;
+  fluxer_username: string;
+  created_at: string;
+}
+
 export interface JobRow {
   id: number;
   host_id: number | null;
@@ -193,6 +200,30 @@ export const SCHEMA = `
     agent_token_hash TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (user_id, host_id)
+  );
+
+  -- One Fluxer account per individual kunguru user (users.kind = 'user').
+  -- The Fluxer username equals the kunguru username; the id is Fluxer's.
+  -- Groups never get a Fluxer account, so there is no row for them.
+  CREATE TABLE IF NOT EXISTS fluxer_accounts (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    fluxer_user_id TEXT NOT NULL UNIQUE,
+    fluxer_username TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  -- Lazy external-password sync bookkeeping: for each (user, platform) the
+  -- app password hash (users.password_hash, argon2) last pushed to that
+  -- platform's account. A missing row or a hash that differs from
+  -- users.password_hash means the
+  -- platform is out of step with the app and the next login (or an explicit
+  -- change/reset) re-pushes the shared password. See server/password-sync.ts.
+  CREATE TABLE IF NOT EXISTS password_sync (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL,
+    synced_hash TEXT NOT NULL,
+    synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, platform)
   );
 `;
 
@@ -715,19 +746,22 @@ export function listSiteUsers(db: Database.Database): SiteAccountRow[] {
 }
 
 // Minimal account row for operations that only need to reach a host (agent
-// update, WebUI restart).
+// update, WebUI restart). `kind` lets callers tell individual users from
+// groups (groups never get a Fluxer account).
 export interface SiteUserRow {
   id: number;
   username: string;
+  kind: "user" | "group";
   ssh_target: string;
 }
 
-// Enabled users on an enabled host whose account is active: the set that
+// Enabled accounts on an enabled host whose account is active: the set that
 // actually has a running Hermes WebUI unit to restart.
 export function listActiveAccountUsers(db: Database.Database): SiteUserRow[] {
   return db
     .prepare(
-      `SELECT u.id AS id, u.username AS username, h.ssh_target AS ssh_target
+      `SELECT u.id AS id, u.username AS username, u.kind AS kind,
+              h.ssh_target AS ssh_target
        FROM users u
        JOIN accounts a ON a.user_id = u.id
        JOIN hosts h ON h.id = a.host_id
@@ -1109,6 +1143,120 @@ export function getAccountByUserHost(
   return db
     .prepare("SELECT * FROM accounts WHERE user_id = ? AND host_id = ?")
     .get(userId, hostId) as Account | undefined;
+}
+
+// --- Fluxer accounts (one per individual kunguru user) ---
+
+export function getFluxerAccount(
+  db: Database.Database,
+  userId: number,
+): FluxerAccountRow | undefined {
+  return db
+    .prepare("SELECT * FROM fluxer_accounts WHERE user_id = ?")
+    .get(userId) as FluxerAccountRow | undefined;
+}
+
+export function getFluxerAccountByFluxerId(
+  db: Database.Database,
+  fluxerUserId: string,
+): FluxerAccountRow | undefined {
+  return db
+    .prepare("SELECT * FROM fluxer_accounts WHERE fluxer_user_id = ?")
+    .get(fluxerUserId) as FluxerAccountRow | undefined;
+}
+
+/** Record (or re-point) the Fluxer account mapped to a kunguru user. */
+export function upsertFluxerAccount(
+  db: Database.Database,
+  userId: number,
+  fluxerUserId: string,
+  fluxerUsername: string,
+): void {
+  db.prepare(
+    `INSERT INTO fluxer_accounts (user_id, fluxer_user_id, fluxer_username)
+     VALUES (?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       fluxer_user_id = excluded.fluxer_user_id,
+       fluxer_username = excluded.fluxer_username`,
+  ).run(userId, fluxerUserId, fluxerUsername);
+}
+
+export function deleteFluxerAccount(db: Database.Database, userId: number): void {
+  db.prepare("DELETE FROM fluxer_accounts WHERE user_id = ?").run(userId);
+}
+
+export function listFluxerAccounts(db: Database.Database): FluxerAccountRow[] {
+  return db
+    .prepare("SELECT * FROM fluxer_accounts ORDER BY user_id ASC")
+    .all() as FluxerAccountRow[];
+}
+
+// --- Lazy external-password sync markers ---
+//
+// `synced_hash` is the app password hash (users.password_hash, argon2) last
+// pushed to that platform's account for the user. A row that matches
+// users.password_hash means the platform is in sync; a missing row or a
+// different hash means the platform is stale and the shared password must be
+// pushed again.
+
+export type SyncPlatform = "snikket" | "fluxer";
+
+export interface PasswordSyncRow {
+  user_id: number;
+  platform: SyncPlatform;
+  synced_hash: string;
+  synced_at: string;
+}
+
+export function getPasswordSync(
+  db: Database.Database,
+  userId: number,
+  platform: SyncPlatform,
+): { synced_hash: string; synced_at: string } | undefined {
+  return db
+    .prepare(
+      "SELECT synced_hash, synced_at FROM password_sync WHERE user_id = ? AND platform = ?",
+    )
+    .get(userId, platform) as
+    | { synced_hash: string; synced_at: string }
+    | undefined;
+}
+
+export function setPasswordSync(
+  db: Database.Database,
+  userId: number,
+  platform: SyncPlatform,
+  hash: string,
+): void {
+  db.prepare(
+    `INSERT INTO password_sync (user_id, platform, synced_hash, synced_at)
+     VALUES (?, ?, ?, datetime('now'))
+     ON CONFLICT(user_id, platform) DO UPDATE SET
+       synced_hash = excluded.synced_hash,
+       synced_at = excluded.synced_at`,
+  ).run(userId, platform, hash);
+}
+
+export function deletePasswordSync(
+  db: Database.Database,
+  userId: number,
+  platform?: SyncPlatform,
+): void {
+  if (platform) {
+    db.prepare(
+      "DELETE FROM password_sync WHERE user_id = ? AND platform = ?",
+    ).run(userId, platform);
+  } else {
+    db.prepare("DELETE FROM password_sync WHERE user_id = ?").run(userId);
+  }
+}
+
+export function listPasswordSync(db: Database.Database): PasswordSyncRow[] {
+  return db
+    .prepare(
+      "SELECT user_id, platform, synced_hash, synced_at FROM password_sync ORDER BY user_id ASC, platform ASC",
+    )
+    .all() as PasswordSyncRow[];
 }
 
 // --- Static sites (owner-scoped: a user or a group) ---

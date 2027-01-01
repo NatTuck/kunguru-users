@@ -71,15 +71,18 @@ import {
   startGroupAgent,
   startGroupAgentServices,
   stopGroupAgentServices,
-  syncSnikketPassword,
+  syncPlatformPasswords,
+  terminateFluxerSessions,
   applyUserModel,
   type GroupProvisionResult,
   type ProvisionResult,
 } from "./provision";
 import {
   LABEL_RULE,
+  USERNAME_RULE,
   appDevHost,
   appHost,
+  isProvisionableGroupName,
   isProvisionableSiteLabel,
   isProvisionableUsername,
   servicePort,
@@ -100,6 +103,7 @@ import { reconcileSites } from "./nginx";
 import { refreshModelsAndRestartWebuis } from "./models";
 import { BASE_DOMAIN } from "./inventory";
 import {
+  FLUXER_DOMAIN,
   HERMES_MODEL,
   listCatalogModels,
   LLM_PROVIDERS,
@@ -155,11 +159,18 @@ function parseId(raw: unknown): number | null {
 
 function toProvisionView(r: ProvisionResult): {
   ok: boolean;
-  jobId: number;
+  jobId: number | null;
   status: string;
   failedStep?: string;
 } {
-  return { ok: r.status === "succeeded", jobId: r.jobId, status: r.status, failedStep: r.failedStep };
+  // jobId 0 = the run was a no-op (no job row); expose null so the UI does not
+  // offer a job log for a job that does not exist.
+  return {
+    ok: r.status === "succeeded",
+    jobId: r.jobId > 0 ? r.jobId : null,
+    status: r.status,
+    failedStep: r.failedStep,
+  };
 }
 
 function currentUserId(res: {
@@ -381,19 +392,26 @@ api.post("/auth/password", requireAuth, async (req, res) => {
     return;
   }
 
-  // Push to Snikket first (when the user has an XMPP account) so the web and
-  // XMPP passwords never drift; abort the change if the sync fails.
+  // Compute the new hash first: the sync records password_sync markers keyed by
+  // the hash matching the plaintext it pushed, so the marker is already right
+  // when the hash is stored (the sync still runs BEFORE the hash update, so a
+  // failed sync leaves the old password in place and the markers untouched).
+  const newHash = await hashPassword(newPassword);
+
+  // Push to the messaging platforms (Snikket and/or Fluxer) first so the web
+  // and chat passwords never drift; abort the change if the sync fails.
   let provisioning: unknown = null;
   if (getAccountForUser(db, userId)) {
     try {
-      const result = await syncSnikketPassword({
+      const result = await syncPlatformPasswords({
         user: { id: userId, username },
         password: newPassword,
+        passwordHash: newHash,
         createdBy: userId,
       });
       if (result.status !== "succeeded") {
         res.status(502).json({
-          error: "could not update your XMPP password; your password was not changed",
+          error: "could not update your messaging password; your password was not changed",
           failedStep: result.failedStep,
           jobId: result.jobId,
         });
@@ -402,14 +420,14 @@ api.post("/auth/password", requireAuth, async (req, res) => {
       provisioning = toProvisionView(result);
     } catch (err) {
       res.status(502).json({
-        error: "could not update your XMPP password; your password was not changed",
-        message: err instanceof Error ? err.message : "snikket sync failed",
+        error: "could not update your messaging password; your password was not changed",
+        message: err instanceof Error ? err.message : "messaging password sync failed",
       });
       return;
     }
   }
 
-  updateUserPasswordHash(db, userId, await hashPassword(newPassword));
+  updateUserPasswordHash(db, userId, newHash);
   deleteSessionsForUser(db, userId, session.tokenHash);
   pwThrottle.clear(userId);
   res.json({ ok: true, provisioning });
@@ -418,12 +436,14 @@ api.post("/auth/password", requireAuth, async (req, res) => {
 // --- Public config ---
 // Domain names the SPA needs to build per-account tool URLs (`<account>.<base>`
 // app, `<account>-dev.<base>` app-dev, `<account>-agent.<base>` WebUI, and
-// `<label>.<base>` static sites) and the XMPP domain. Public: these are DNS
-// names. The login app's own host is server-side only.
+// `<label>.<base>` static sites) and the messaging platform domains (XMPP via
+// Snikket, and Fluxer). Empty = that platform is disabled for this deployment.
+// Public: these are DNS names. The login app's own host is server-side only.
 api.get("/config", (_req, res) => {
   res.json({
     baseDomain: BASE_DOMAIN,
     xmppDomain: XMPP_DOMAIN,
+    fluxerDomain: FLUXER_DOMAIN,
   });
 });
 
@@ -500,7 +520,7 @@ api.post("/users", requireAuth, requireAdmin, async (req, res) => {
     hostId?: unknown;
   };
   if (!isValidUsername(username)) {
-    res.status(400).json({ error: `invalid username: ${LABEL_RULE}` });
+    res.status(400).json({ error: `invalid username: ${USERNAME_RULE}` });
     return;
   }
   const targetRole: Role = isRole(role) ? role : "user";
@@ -552,6 +572,7 @@ api.post("/users", requireAuth, requireAdmin, async (req, res) => {
         user: { id: user.id, username: user.username },
         hostId: targetHostId,
         password,
+        passwordHash: hash,
         // Create sets a fresh shared password; force it so web and XMPP cannot
         // drift even if a Snikket account with this name somehow already exists.
         forceTenantPassword: true,
@@ -642,25 +663,46 @@ api.post("/users/:id/disable", requireAuth, requireAdmin, async (req, res) => {
 
   setUserEnabled(db, id, false);
 
-  // Keep the Snikket account (identity/affiliation) but neutralize it by
-  // randomizing its password, and cut the user's Hermes agent off: revoke its
-  // gateway key and stop its gateway. The random value is never shown or
+  // Keep the messaging accounts (identity/affiliation) but neutralize them by
+  // randomizing their passwords, and cut the user's Hermes agent off: revoke
+  // its gateway key and stop its gateway. The random value is never shown or
   // stored.
-  let provisioning: unknown = null;
+  let provisioning: { ok: boolean; [key: string]: unknown } | null = null;
+  const noteProvisionFailure = (message: string): void => {
+    // Merge rather than overwrite: several independent steps can fail and the
+    // response must keep every message.
+    if (provisioning === null) {
+      provisioning = { ok: false, message };
+      return;
+    }
+    provisioning.ok = false;
+    const prev = typeof provisioning.message === "string" ? provisioning.message : "";
+    provisioning.message = prev ? `${prev}; ${message}` : message;
+  };
   const account = getAccountForUser(db, id);
   if (account) {
     try {
-      const result = await syncSnikketPassword({
+      const result = await syncPlatformPasswords({
         user: { id: target.id, username: target.username },
         password: generatePassword(),
         createdBy: currentUserId(res) ?? null,
       });
-      provisioning = toProvisionView(result);
+      provisioning = toProvisionView(result) as { ok: boolean; [key: string]: unknown };
     } catch (err) {
-      provisioning = {
-        ok: false,
-        message: err instanceof Error ? err.message : "failed to randomize snikket password",
-      };
+      noteProvisionFailure(
+        err instanceof Error ? err.message : "failed to randomize messaging password",
+      );
+    }
+    // Drop any live Fluxer sessions (the randomized password blocks new ones).
+    // Best-effort: the account is already disabled and its password changed,
+    // so a Fluxer hiccup here is logged, not reported as a failed disable.
+    const terminated = await terminateFluxerSessions({
+      user: { id: target.id, username: target.username },
+    });
+    if (!terminated.ok) {
+      console.warn(
+        `disable ${target.username}: could not terminate fluxer sessions: ${terminated.error ?? "unknown error"}`,
+      );
     }
     try {
       await deactivateUserAccess({
@@ -668,10 +710,9 @@ api.post("/users/:id/disable", requireAuth, requireAdmin, async (req, res) => {
         createdBy: currentUserId(res) ?? null,
       });
     } catch (err) {
-      provisioning = {
-        ok: false,
-        message: err instanceof Error ? err.message : "failed to stop hermes / deactivate llm key",
-      };
+      noteProvisionFailure(
+        err instanceof Error ? err.message : "failed to stop hermes / deactivate llm key",
+      );
     }
   }
 
@@ -707,7 +748,8 @@ api.post("/users/:id/enable", requireAuth, requireAdmin, async (req, res) => {
   }
 
   const password = generatePassword();
-  updateUserPasswordHash(db, id, await hashPassword(password));
+  const passwordHash = await hashPassword(password);
+  updateUserPasswordHash(db, id, passwordHash);
   setUserEnabled(db, id, true);
 
   let jobId: number | null = null;
@@ -719,6 +761,7 @@ api.post("/users/:id/enable", requireAuth, requireAdmin, async (req, res) => {
         user: { id: target.id, username: target.username },
         hostId: account.host_id,
         password,
+        passwordHash,
         // Disable randomized the XMPP credential, so enable must re-set it.
         forceTenantPassword: true,
         createdBy: currentUserId(res) ?? null,
@@ -920,16 +963,17 @@ api.post("/users/:id/reset-password", requireAuth, requireAdmin, async (req, res
   const account = getAccountForUser(db, id);
   if (account) {
     try {
-      const result = await syncSnikketPassword({
+      const result = await syncPlatformPasswords({
         user: { id: target.id, username: target.username },
         password,
+        passwordHash: hash,
         createdBy: currentUserId(res) ?? null,
       });
       provisioning = toProvisionView(result);
     } catch (err) {
       provisioning = {
         ok: false,
-        message: err instanceof Error ? err.message : "snikket password sync failed",
+        message: err instanceof Error ? err.message : "messaging password sync failed",
       };
     }
   }
@@ -947,6 +991,10 @@ api.post("/users/:id/reset-password", requireAuth, requireAdmin, async (req, res
 const MESSAGE_MAX = 2000;
 
 api.post("/users/:id/message", requireAuth, requireAdmin, async (req, res) => {
+  if (!XMPP_DOMAIN) {
+    res.status(400).json({ error: "XMPP is not configured for this deployment" });
+    return;
+  }
   const id = parseId(req.params.id);
   if (id == null) {
     res.status(400).json({ error: "invalid id" });
@@ -1846,7 +1894,7 @@ api.post("/agent/groups", agentAuth, async (req, res) => {
     return;
   }
   const { name } = (req.body ?? {}) as { name?: unknown };
-  if (!isProvisionableUsername(name)) {
+  if (!isProvisionableGroupName(name)) {
     res.status(400).json({ error: `invalid group name: ${LABEL_RULE}` });
     return;
   }
@@ -2058,7 +2106,7 @@ api.post("/groups", requireAuth, async (req, res) => {
     owner?: unknown;
     hostId?: unknown;
   };
-  if (!isProvisionableUsername(name)) {
+  if (!isProvisionableGroupName(name)) {
     res.status(400).json({ error: `invalid group name: ${LABEL_RULE}` });
     return;
   }
@@ -2460,6 +2508,10 @@ api.post("/groups/:id/hermes", requireAuth, (req, res) => {
 // Message as the group's agent to a chosen member (a group has no single home
 // channel, so the sender picks).
 api.post("/groups/:id/message", requireAuth, async (req, res) => {
+  if (!XMPP_DOMAIN) {
+    res.status(400).json({ error: "XMPP is not configured for this deployment" });
+    return;
+  }
   const id = parseId(req.params.id);
   if (id == null) {
     res.status(400).json({ error: "invalid id" });

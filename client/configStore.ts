@@ -4,6 +4,7 @@ import { get } from "./api";
 export interface AppConfig {
   baseDomain: string;
   xmppDomain: string;
+  fluxerDomain: string;
 }
 
 interface ConfigState {
@@ -22,7 +23,7 @@ export const useConfigStore = create<ConfigState>((set) => ({
       const data = await get<AppConfig>("/api/config");
       set({ config: data });
     } catch {
-      set({ config: { baseDomain: "", xmppDomain: "" } });
+      set({ config: { baseDomain: "", xmppDomain: "", fluxerDomain: "" } });
     }
   },
 }));

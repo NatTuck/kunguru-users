@@ -25,12 +25,28 @@ WG_PORT=""
 WG_NAT_IFACE=""
 WG_PEER_DEFAULT_GATEWAY="0"
 
-# --- Snikket (same host) ---
-SNIKKET_HOST="solo"
-SNIKKET_DOMAIN="chat.solo.example.net"
+# --- Instance config (platforms come from deploy/instances/<name>.json) ---
+# A `snikket` / `fluxer` block in that JSON turns that platform on for this
+# deployment; absent = disabled. Host/domain are NOT set here.
+# REQUIRED, and it must name THIS deployment's JSON: copy
+# deploy/instances/single.example.json to deploy/instances/<name>.json (its
+# hosts are `solo`, matching the inventory below), edit the domains, then set
+# the name here. Never point a single-host deployment at another instance's
+# JSON (e.g. kunguru.net): it would adopt that deployment's domains and hosts.
+INSTANCE=""
+
+# --- Snikket (operational knobs; enabled by the instance's snikket block) ---
 SNIKKET_ADMIN_EMAIL=""
 SNIKKET_TWEAK_HTTP_PORT="5080"
 SNIKKET_TWEAK_HTTPS_PORT="5443"
+
+# --- Fluxer (operational knobs; enabled by the instance's fluxer block) ---
+FLUXER_VERSION="2026.1229.162338"
+# FLUXER_LIVEKIT_NODE_IP=""
+FLUXER_PORT="8080"
+FLUXER_BACKUP_SCHEDULE="daily"
+FLUXER_BACKUP_KEEP="7"
+FLUXER_BACKUP_HOUR="3"
 
 # --- Olla LLM gateway (same host) ---
 OLLA_HOST="solo"

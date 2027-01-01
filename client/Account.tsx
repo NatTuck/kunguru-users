@@ -28,11 +28,20 @@ export default function Account() {
           description="Open your agent's web interface to see its chats and activity."
           href={agent}
         />
-        <ToolCard
-          title="Setting up XMPP"
-          description="Chat with your agent from a phone or desktop XMPP app."
-          to="/xmpp"
-        />
+        {config?.xmppDomain && (
+          <ToolCard
+            title="Setting up XMPP"
+            description="Chat with your agent from a phone or desktop XMPP app."
+            to="/xmpp"
+          />
+        )}
+        {config?.fluxerDomain && (
+          <ToolCard
+            title="Fluxer"
+            description="Chat on the Fluxer server with your kunguru username and password."
+            to="/fluxer"
+          />
+        )}
       </div>
 
       <h2 className="mt-10 mb-4 text-2xl font-semibold tracking-tight">Your apps</h2>

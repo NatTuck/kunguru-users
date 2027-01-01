@@ -11,6 +11,7 @@ import {
   getAccountByUserHost,
   getAccountForUser,
   getDb,
+  getFluxerAccount,
   getHostById,
   getHostByName,
   getJob,
@@ -25,9 +26,12 @@ import {
   setAccountAgentTokenHash,
   setAccountModel,
   setAccountStatus,
+  setPasswordSync,
+  upsertFluxerAccount,
   type Account,
   type Host,
   type JobStatus,
+  type SyncPlatform,
   type User,
 } from "./db";
 import {
@@ -37,6 +41,7 @@ import {
   PORT_APP_DEV,
   PORT_HERMES_WEBUI,
   DOCS_SITE_LABEL,
+  FLUXER_HOST_NAME,
   PRIVATE_DOMAIN,
   SCRIPTS_DIR,
   SNIKKET_HOST_NAME,
@@ -50,9 +55,17 @@ import {
   HERMES_REASONING_EFFORT,
   issueLlmKey,
   retireLlmKey,
+  FLUXER_DOMAIN,
   XMPP_DOMAIN,
 } from "./llm";
 import { getIdentitySigner } from "./identity";
+import {
+  fluxerCreateUser,
+  fluxerFindUserByUsername,
+  fluxerRenameUser,
+  fluxerSetPassword,
+  fluxerTerminateSessions,
+} from "./fluxer";
 import { runRemote } from "./transport/run";
 import { reconcileSites } from "./nginx";
 import { staticSiteHost } from "./sites";
@@ -87,7 +100,7 @@ export const AGENT_TOKEN_PROFILE = "agent-token";
 export const REPAIR_PROFILE = "account-repair";
 export const GROUP_AGENT_STOP_PROFILE = "group-agent-stop";
 
-type StepTarget = "user-host" | "snikket-host";
+type StepTarget = "user-host" | "snikket-host" | "fluxer-host";
 
 interface ProfileStepDef {
   name: string;
@@ -114,12 +127,16 @@ export const PROFILES: Record<string, ProfileStepDef[]> = {
     { name: "agent-token", scriptRel: "account/ensure-agent-token.sh", target: "user-host" },
     { name: "snikket-account", scriptRel: "snikket/ensure-account.sh", target: "snikket-host" },
     { name: "snikket-agent-account", scriptRel: "snikket/ensure-account.sh", target: "snikket-host" },
+    // The tenant's Fluxer account (one per individual user; the username is
+    // the kunguru username). In-process (server/fluxer.ts), not a remote script.
+    { name: "fluxer-account", scriptRel: "", target: "fluxer-host" },
     { name: "hermes", scriptRel: "hermes/ensure.sh", target: "user-host" },
     { name: "webui", scriptRel: "webui/ensure.sh", target: "user-host" },
     { name: "soul-prefix", scriptRel: "hermes/ensure-soul-prefix.sh", target: "user-host" },
   ],
   [PASSWORD_SYNC_PROFILE]: [
     { name: "snikket-password", scriptRel: "snikket/ensure-account.sh", target: "snikket-host" },
+    { name: "fluxer-password", scriptRel: "", target: "fluxer-host" },
   ],
   [MODEL_SET_PROFILE]: [
     { name: "hermes-model", scriptRel: "hermes/set-model.sh", target: "user-host" },
@@ -161,6 +178,7 @@ export const PROFILES: Record<string, ProfileStepDef[]> = {
   // repairAccount only when the account has none yet.
   [REPAIR_PROFILE]: [
     { name: "app-slots", scriptRel: "account/ensure-apps.sh", target: "user-host" },
+    { name: "fluxer-account", scriptRel: "", target: "fluxer-host" },
     { name: "hermes", scriptRel: "hermes/ensure.sh", target: "user-host" },
     { name: "webui", scriptRel: "webui/ensure.sh", target: "user-host" },
     { name: "soul-prefix", scriptRel: "hermes/ensure-soul-prefix.sh", target: "user-host" },
@@ -173,6 +191,9 @@ export function agentUsername(username: string): string {
 }
 
 export interface ProvisionResult {
+  // 0 when the run had nothing to do (e.g. a password sync on a deployment with
+  // no XMPP platform): no job row exists to inspect (toProvisionView maps it to
+  // a null jobId so the UI does not offer a job log).
   jobId: number;
   status: JobStatus;
   failedStep?: string;
@@ -181,6 +202,12 @@ export interface ProvisionResult {
 function snikketHost(db: ReturnType<typeof getDb>): Host {
   const h = getHostByName(db, SNIKKET_HOST_NAME);
   if (!h || !h.enabled) throw new Error(`snikket host '${SNIKKET_HOST_NAME}' not configured`);
+  return h;
+}
+
+function fluxerHost(db: ReturnType<typeof getDb>): Host {
+  const h = getHostByName(db, FLUXER_HOST_NAME);
+  if (!h || !h.enabled) throw new Error(`fluxer host '${FLUXER_HOST_NAME}' not configured`);
   return h;
 }
 
@@ -193,6 +220,12 @@ interface RunJobOpts {
   // Force the tenant Snikket step to (re)set the password even when the account
   // already exists (explicit reset / enable after disable randomized it).
   forceTenantPassword?: boolean;
+  // The app password hash (users.password_hash, argon2) matching `password`,
+  // when the caller knows it. Any step that actually pushes a password records
+  // it in the password_sync markers (so a lazy login sync knows the platform is
+  // in sync).
+  // Omitted when the run carries no password (a repair converges without one).
+  passwordHash?: string;
   createdBy: number | null;
   profile: string;
   jobHostId: number;
@@ -243,6 +276,97 @@ function docsSiteUrl(db: ReturnType<typeof getDb>): string {
   return `https://${staticSiteHost(site.label, site.apex === 1)}`;
 }
 
+/**
+ * In-process Fluxer steps (the Fluxer admin API is HTTP on loopback, so no
+ * remote script is piped). Both return the step's log text; a throw marks the
+ * step failed. The kunguru user is the identity: the Fluxer username is the
+ * kunguru username, and `fluxer_accounts` records the mapping.
+ *
+ *  - fluxer-account: ensure the account exists (adopt an account already
+ *    named the same, else create it), record the mapping, and set the
+ *    password when the account was just created or the run forces it.
+ *  - fluxer-password: set the password on the mapped account (creating /
+ *    adopting it when missing) — used by the password-sync profile.
+ */
+async function runFluxerStep(
+  db: ReturnType<typeof getDb>,
+  stepName: "fluxer-account" | "fluxer-password",
+  user: Pick<User, "id" | "username">,
+  password: string | undefined,
+  forcePassword: boolean,
+): Promise<{ output: string; passwordSet: boolean }> {
+  const lines: string[] = [];
+  let mapped = getFluxerAccount(db, user.id);
+  let account = mapped
+    ? await fluxerFindUserByUsername(mapped.fluxer_username)
+    : null;
+  let created = false;
+
+  // The mapping's recorded name and the account's current name can differ if
+  // the account was renamed on the Fluxer side. Re-point the mapping to the
+  // name the account actually has (the kunguru username is immutable here, so
+  // a rename is always a Fluxer-side rename, not a kunguru rename).
+  if (mapped && account && account.username !== mapped.fluxer_username) {
+    upsertFluxerAccount(db, user.id, account.id, account.username);
+    lines.push(
+      `fluxer account ${account.username} (${account.id}) renamed on the Fluxer side; mapping updated`,
+    );
+  }
+
+  if (!account) {
+    // Not mapped, or the mapped account is gone: look up by kunguru username.
+    account = await fluxerFindUserByUsername(user.username);
+    if (account) {
+      upsertFluxerAccount(db, user.id, account.id, account.username);
+      lines.push(`adopted existing fluxer account ${account.username} (${account.id})`);
+    } else {
+      const made = await fluxerCreateUser(user.username);
+      account = { id: made.id, username: made.username };
+      upsertFluxerAccount(db, user.id, account.id, account.username);
+      created = true;
+      lines.push(`created fluxer account ${account.username} (${account.id})`);
+    }
+  } else if (!created) {
+    lines.push(`fluxer account ${account.username} (${account.id}) exists`);
+  }
+
+  // A mapped account's username should be the kunguru username; if the two
+  // differ (the mapping points at another name, or the user was renamed before
+  // the rename reached Fluxer), converge it with a rename. Only for an account
+  // we already had mapped: a freshly created or adopted account is looked up
+  // by the kunguru username, so renaming it could collide with an existing
+  // account (failing the whole repair) or rename someone else's account.
+  if (mapped && !created && account.username !== user.username) {
+    await fluxerRenameUser(account.id, user.username);
+    upsertFluxerAccount(db, user.id, account.id, user.username);
+    lines.push(
+      `renamed fluxer account ${account.username} -> ${user.username} (${account.id})`,
+    );
+    account = { id: account.id, username: user.username };
+  }
+
+  const setPassword =
+    stepName === "fluxer-password" || created || forcePassword;
+  let passwordSet = false;
+  if (setPassword && password) {
+    await fluxerSetPassword(account.id, password);
+    passwordSet = true;
+    lines.push(`fluxer password set for ${account.username}`);
+  } else if (created && !password) {
+    // A repair run carries no password (the app only stores a hash). The
+    // account exists and is mapped, but it cannot be signed in to until an
+    // admin resets the password (reset-password) or the user changes theirs.
+    lines.push(
+      "fluxer account created without a password; run reset-password (or have the user change their password) to set it",
+    );
+  } else if (setPassword) {
+    lines.push("no password in this run; fluxer password left unset");
+  } else {
+    lines.push("fluxer password left unchanged");
+  }
+  return { output: lines.join("\n"), passwordSet };
+}
+
 async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
   const db = getDb();
   const docsUrl = docsSiteUrl(db);
@@ -255,7 +379,9 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
     createJobStep(db, {
       jobId,
       seq,
-      script: s.def.scriptRel,
+      // In-process steps (fluxer-account / fluxer-password) have no script:
+      // label the job log with the step name instead of an empty script.
+      script: s.def.scriptRel || s.def.name,
       targetHostId: s.host.id,
       targetSsh: s.host.ssh_target,
     }),
@@ -264,6 +390,16 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
   let status: JobStatus = "succeeded";
   let failedStep: string | undefined;
 
+  // Record a password_sync marker for a step that actually pushed the shared
+  // password to a platform (so the lazy on-login sync knows it is in sync).
+  // The hash is the one matching the plaintext in this run, passed by the
+  // caller (`opts.passwordHash`): /auth/password computes the new hash before
+  // the sync so the marker always matches what was pushed.
+  const markPushed = (platform: "snikket" | "fluxer"): void => {
+    if (!opts.passwordHash) return;
+    setPasswordSync(db, user.id, platform, opts.passwordHash);
+  };
+
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
     const stepRow = stepRows[i];
@@ -271,17 +407,34 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
     let output = "";
     let ok = true;
     try {
+      if (s.def.name === "fluxer-account" || s.def.name === "fluxer-password") {
+        // In-process: the Fluxer admin API is HTTP on loopback.
+        const res = await runFluxerStep(
+          db,
+          s.def.name,
+          user,
+          password,
+          Boolean(opts.forceTenantPassword),
+        );
+        output = res.output;
+        if (res.passwordSet) markPushed("fluxer");
+        finishJobStep(db, stepRow.id, "succeeded", 0, output);
+        continue;
+      }
       const script = await readFile(join(SCRIPTS_DIR, s.def.scriptRel), "utf8");
       const env: Record<string, string> = { USERNAME: user.username };
       if (opts.action) env.HERMES_ACTION = opts.action;
-      if (s.def.name === "snikket-account" || s.def.name === "snikket-password") {
+      if (
+        XMPP_DOMAIN &&
+        (s.def.name === "snikket-account" || s.def.name === "snikket-password")
+      ) {
         env.SNIKKET_ACCOUNT_USERNAME = user.username;
         if (password) env.SNIKKET_ACCOUNT_PASSWORD = password;
         if (opts.forceTenantPassword || s.def.name === "snikket-password") {
           env.SNIKKET_ACCOUNT_FORCE = "1";
         }
       }
-      if (s.def.name === "snikket-agent-account") {
+      if (XMPP_DOMAIN && s.def.name === "snikket-agent-account") {
         env.SNIKKET_ACCOUNT_USERNAME = opts.agent?.username ?? agentUsername(user.username);
         env.SNIKKET_ACCOUNT_PASSWORD = opts.agent?.password ?? password ?? "";
         // The agent's XMPP identity is internal; always converge it to the
@@ -305,7 +458,7 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
         env.HERMES_REASONING_EFFORT = HERMES_REASONING_EFFORT;
         if (opts.update) env.HERMES_UPDATE = "1";
         if (opts.llm?.apiKey) env.HERMES_LLM_API_KEY = opts.llm.apiKey;
-        if (opts.agent) {
+        if (opts.agent && XMPP_DOMAIN) {
           env.XMPP_JID = `${opts.agent.username}@${XMPP_DOMAIN}`;
           env.XMPP_PASSWORD = opts.agent.password;
           env.XMPP_ALLOWED_USERS = (
@@ -344,7 +497,9 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
       }
       if (s.def.name === "soul") {
         env.KUNGURU_GROUP_MEMBERS = (opts.groupMembers ?? []).join(" ");
-        env.KUNGURU_XMPP_DOMAIN = XMPP_DOMAIN;
+        // XMPP is optional: with no snikket block there is no domain and no
+        // JID allowlist to write (ensure-soul.sh skips it when unset).
+        if (XMPP_DOMAIN) env.KUNGURU_XMPP_DOMAIN = XMPP_DOMAIN;
         if (BASE_DOMAIN) env.KUNGURU_BASE_DOMAIN = BASE_DOMAIN;
         env.KUNGURU_AUTH_HOST = PRIVATE_DOMAIN;
         env.KUNGURU_DOCS_URL = docsUrl;
@@ -392,6 +547,21 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
       exitCode = res.exitCode ?? 1;
       output = res.output;
       ok = res.exitCode === 0;
+      if (ok && s.def.name === "snikket-password" && password) {
+        // The password-sync step always sets the password (SNIKKET_ACCOUNT_FORCE
+        // is 1 for it), so a successful run means the platform is in sync.
+        markPushed("snikket");
+      } else if (
+        ok &&
+        s.def.name === "snikket-account" &&
+        password &&
+        (opts.forceTenantPassword ||
+          /(account '[^']*' created|password updated)/.test(output))
+      ) {
+        // The tenant step only sets the password when the account is created
+        // or forced; its log says which happened.
+        markPushed("snikket");
+      }
     } catch (err) {
       exitCode = 1;
       output = err instanceof Error ? err.message : String(err);
@@ -413,14 +583,32 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
   return { jobId, status, failedStep };
 }
 
+// Messaging platforms are optional (a deployment may omit the `snikket` and/or
+// `fluxer` block). Steps targeting a disabled platform are dropped, so a
+// platform-less (or single-platform) deployment can still provision.
+function platformSteps(defs: ProfileStepDef[]): ProfileStepDef[] {
+  return defs.filter((d) => {
+    if (d.target === "user-host") return true;
+    if (d.target === "snikket-host") return Boolean(XMPP_DOMAIN);
+    if (d.target === "fluxer-host") return Boolean(FLUXER_DOMAIN);
+    return false;
+  });
+}
+
+function hostForTarget(db: ReturnType<typeof getDb>, target: StepTarget, userHost: Host): Host {
+  if (target === "user-host") return userHost;
+  if (target === "snikket-host") return snikketHost(db);
+  return fluxerHost(db);
+}
+
 function stepsFor(
   db: ReturnType<typeof getDb>,
   profile: string,
   userHost: Host,
 ): StepRuntime[] {
-  return PROFILES[profile].map((def) => ({
+  return platformSteps(PROFILES[profile]).map((def) => ({
     def,
-    host: def.target === "user-host" ? userHost : snikketHost(db),
+    host: hostForTarget(db, def.target, userHost),
   }));
 }
 
@@ -446,6 +634,10 @@ export function startStandardAccountProvision(opts: {
   createdBy: number | null;
   password?: string;
   forceTenantPassword?: boolean;
+  // The users.password_hash value matching `password` (see
+  // RunJobOpts.passwordHash); create/enable pass it so the standard-account run
+  // records the password_sync markers.
+  passwordHash?: string;
 }): { jobId: number } {
   if (inFlight.has(opts.user.id)) {
     throw new Error("a provisioning run is already in progress for this user");
@@ -468,6 +660,7 @@ export function startStandardAccountProvision(opts: {
     user: opts.user,
     password: opts.password,
     forceTenantPassword: opts.forceTenantPassword,
+    passwordHash: opts.passwordHash,
     createdBy: opts.createdBy,
     target,
     accountId: account.id,
@@ -496,8 +689,11 @@ async function repairAccount(opts: {
 }): Promise<ProvisionResult> {
   const db = getDb();
   const defs: ProfileStepDef[] = [];
-  for (const def of PROFILES[REPAIR_PROFILE]) {
-    if (def.name === "app-slots") {
+  for (const def of platformSteps(PROFILES[REPAIR_PROFILE])) {
+    if (def.name === "fluxer-account") {
+      // Individual users only: groups never get a Fluxer account.
+      if (opts.accountKind === "user") defs.push(def);
+    } else if (def.name === "app-slots") {
       defs.push(def);
     } else if (opts.account.llm_key_hash) {
       // hermes/webui only for accounts that already have an agent; a group
@@ -526,7 +722,7 @@ async function repairAccount(opts: {
     profile: REPAIR_PROFILE,
     jobHostId: opts.host.id,
     jobId: opts.jobId,
-    steps: defs.map((def) => ({ def, host: opts.host })),
+    steps: defs.map((def) => ({ def, host: hostForTarget(db, def.target, opts.host) })),
     action: "repair",
     accountKind: opts.accountKind,
     model: opts.account.hermes_model ?? undefined,
@@ -612,7 +808,9 @@ export function startFleetRepair(opts: { createdBy: number | null }): {
   for (const u of listActiveAccountUsers(db)) {
     if (seen.has(u.id)) continue;
     seen.add(u.id);
-    targets.push({ id: u.id, username: u.username, kind: "user" });
+    // The row's own kind: groups never get a Fluxer account (and their names
+    // may contain hyphens, which Fluxer refuses).
+    targets.push({ id: u.id, username: u.username, kind: u.kind });
   }
   for (const g of listAllGroups(db, -1)) {
     if (!g.enabled || seen.has(g.id)) continue;
@@ -719,6 +917,7 @@ async function runStandardAccountProvision(opts: {
   user: Pick<User, "id" | "username">;
   password?: string;
   forceTenantPassword?: boolean;
+  passwordHash?: string;
   createdBy: number | null;
   target: Host;
   accountId: number;
@@ -740,6 +939,7 @@ async function runStandardAccountProvision(opts: {
       user: opts.user,
       password: opts.password,
       forceTenantPassword: opts.forceTenantPassword,
+      passwordHash: opts.passwordHash,
       createdBy: opts.createdBy,
       profile: STANDARD_ACCOUNT_PROFILE,
       jobHostId: opts.target.id,
@@ -929,7 +1129,7 @@ export async function ensureGroupMembership(
         env: {
           USERNAME: group.username,
           KUNGURU_GROUP_MEMBERS: members.join(" "),
-          KUNGURU_XMPP_DOMAIN: XMPP_DOMAIN,
+          ...(XMPP_DOMAIN ? { KUNGURU_XMPP_DOMAIN: XMPP_DOMAIN } : {}),
         },
         timeoutMs: 120_000,
       });
@@ -1062,9 +1262,9 @@ async function runGroupAgent(
       accountId: account.id,
       username: group.username,
     });
-    const steps: StepRuntime[] = PROFILES[GROUP_HERMES_PROFILE].map((def) => ({
+    const steps: StepRuntime[] = platformSteps(PROFILES[GROUP_HERMES_PROFILE]).map((def) => ({
       def,
-      host: def.target === "user-host" ? host : snikketHost(db),
+      host: hostForTarget(db, def.target, host),
     }));
     const result = await runJob({
       user: group,
@@ -1163,19 +1363,74 @@ export async function sendAgentXmppMessage(opts: {
   return { ok: res.exitCode === 0, output: res.output };
 }
 
-/** Re-pushes the shared password to Snikket only (used on reset/disable). */
-export async function syncSnikketPassword(opts: {
+/**
+ * Re-pushes the shared password to every enabled messaging platform (Snikket
+ * and/or Fluxer) — used on reset/disable/enable/self password change.
+ *
+ * Both platforms are optional: when neither is configured there is nothing to
+ * push to and the run is a no-op (jobId 0, mapped to a null jobId by
+ * toProvisionView). The job is hosted on the gateway host of the first enabled
+ * platform.
+ */
+export async function syncPlatformPasswords(opts: {
   user: Pick<User, "id" | "username">;
   password: string;
   createdBy: number | null;
+  // The hash matching `password` (users.password_hash, or the hash about to be
+  // stored); when given, each platform step that actually sets the password
+  // records it in the password_sync markers (see server/password-sync.ts).
+  // Omitted means "do not touch the markers" (e.g. disable, which randomizes).
+  passwordHash?: string;
+  // Restrict the run to these platforms (the lazy on-login sync pushes only
+  // the platforms that are actually stale). Omitted = every enabled platform.
+  onlyPlatforms?: SyncPlatform[];
 }): Promise<ProvisionResult> {
+  if (!XMPP_DOMAIN && !FLUXER_DOMAIN) return { jobId: 0, status: "succeeded" };
   const db = getDb();
-  const host = snikketHost(db);
-  const steps: StepRuntime[] = PROFILES[PASSWORD_SYNC_PROFILE].map((def) => ({
-    def,
-    host,
-  }));
+  const host = XMPP_DOMAIN ? snikketHost(db) : fluxerHost(db);
+  const wanted = opts.onlyPlatforms
+    ? new Set<"snikket-password" | "fluxer-password">(
+        opts.onlyPlatforms.map((p) =>
+          p === "snikket" ? "snikket-password" : "fluxer-password",
+        ),
+      )
+    : null;
+  const steps: StepRuntime[] = platformSteps(PROFILES[PASSWORD_SYNC_PROFILE])
+    .filter((def) => !wanted || wanted.has(def.name as "snikket-password" | "fluxer-password"))
+    .map((def) => ({ def, host: hostForTarget(db, def.target, host) }));
+  if (steps.length === 0) return { jobId: 0, status: "succeeded" };
   return runJob({ ...opts, profile: PASSWORD_SYNC_PROFILE, jobHostId: host.id, steps });
+}
+
+/** @deprecated use syncPlatformPasswords (covers both Snikket and Fluxer). */
+export const syncSnikketPassword = syncPlatformPasswords;
+
+/**
+ * Best-effort Fluxer sign-out for a disabled account (the password is
+ * randomized by the password-sync profile; this drops any live sessions).
+ * Never throws: a Fluxer hiccup must not undo a completed disable, so the
+ * failure is reported in the result and logged for the caller.
+ */
+export async function terminateFluxerSessions(opts: {
+  user: Pick<User, "id" | "username">;
+}): Promise<{ ok: boolean; terminated: boolean; error?: string }> {
+  if (!FLUXER_DOMAIN) return { ok: true, terminated: false };
+  try {
+    const db = getDb();
+    const mapped = getFluxerAccount(db, opts.user.id);
+    const account = mapped
+      ? await fluxerFindUserByUsername(mapped.fluxer_username)
+      : await fluxerFindUserByUsername(opts.user.username);
+    if (!account) return { ok: true, terminated: false };
+    await fluxerTerminateSessions(account.id);
+    return { ok: true, terminated: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(
+      `terminateFluxerSessions(${opts.user.username}) failed: ${message}`,
+    );
+    return { ok: false, terminated: false, error: message };
+  }
 }
 
 /**

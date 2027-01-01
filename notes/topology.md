@@ -17,14 +17,21 @@ Related: `DESIGN.md` (problem statement), `expanded-design.md` (trust model),
 | Role | Runs |
 |---|---|
 | admin app | `kunguru-users` + its SQLite DB — always on the host that runs nginx, because `/internal/auth` is a loopback endpoint for nginx |
-| gateway | public nginx/TLS, the auth gate, Snikket, Olla |
+| gateway | public nginx/TLS, the auth gate, Snikket, Fluxer, Olla |
 | user server | tenant Linux accounts, Hermes agents, WebUIs, tenant apps, static docroots |
 
 Roles may overlap (`DESIGN.md`). A host row's `role` column is informational
 (ordering/display only): routing and provisioning resolve hosts by name
-(`gatewayHost`, `snikketHost`) and by `sshTarget`. `sshTarget: "localhost"`
+(`gatewayHost`, and the optional `snikket`/`fluxer` block's `host`) and by
+`sshTarget`. `sshTarget: "localhost"`
 means "the host the app itself runs on" — the existing co-located convention in
 `server/provision.ts` and `server/nginx.ts`.
+
+The messaging platforms are **optional per deployment**: the instance JSON's
+`snikket` and `fluxer` blocks (each `{ "host": "<gateway host>", "domain": ... }`)
+decide whether that platform is part of the deployment. Absent block = disabled
+(no bootstrap step, no nginx vhost, no provisioning steps). Both blocks, if
+present, must name the gateway host — their nginx vhosts live there.
 
 ## 2. Configs
 
@@ -48,14 +55,15 @@ All roles on one machine. Sketch (`deploy/instances/`):
   "domain": "example.net",
   "cookieDomain": "users.example.net",
   "gatewayHost": "solo",
-  "snikketHost": "solo",
   "gatewayWgIp": "",
+  "snikket": { "host": "solo", "domain": "chat.example.net" },
   "hosts": [{ "name": "solo", "role": "admin", "sshTarget": "localhost" }]
 }
 ```
 
-Other fields (ACME email, cert name, SSH user, XMPP domain, LLM endpoint,
-runtime) are as in the reference instance. `gatewayWgIp` is shown empty because
+Other fields (ACME email, cert name, SSH user, LLM endpoint, runtime) are as in
+the reference instance; add a `fluxer` block of the same shape to enable Fluxer
+(see `notes/fluxer.md`). `gatewayWgIp` is shown empty because
 nothing consumes it when every account is co-located; today's validator still
 requires a value (P1 makes it conditional).
 
@@ -78,7 +86,7 @@ One host is now functional end to end:
 - host operations on a `localhost` host run **locally** (`sudo -n env -i … bash
   -s`) — no ssh-to-self, no key setup;
 - `gatewayWgIp` may be empty (it is required only when a host is not local);
-  `gatewayHost`/`snikketHost` must name a host in `hosts`;
+  `gatewayHost` and each platform block's `host` must name a host in `hosts`;
 - bootstrap skips WireGuard when the inventory has one host (or
   `SKIP_WIREGUARD=1`);
 - `pnpm hosts-prune --apply` disables host rows that are no longer in the
@@ -148,7 +156,8 @@ Any change on `feature/groups` (Phase 2b/3) must keep these true:
 ## 5. P1 status
 
 Done: optional `gatewayWgIp` (required only when a host is not local),
-`gatewayHost`/`snikketHost` validated against `hosts`, local transport for
+`gatewayHost` and the platform blocks' `host` validated against `hosts`, local
+transport for
 `sshTarget: localhost`, bootstrap skipping WireGuard on a single host (or
 `SKIP_WIREGUARD=1`), `pnpm hosts-prune`, and the single-host templates.
 

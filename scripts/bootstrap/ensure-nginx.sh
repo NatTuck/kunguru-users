@@ -11,20 +11,24 @@
 #        * :443 -> when Snikket's certs exist, terminate TLS with them and proxy
 #                  to Snikket's HTTPS tweak port (verify-off upstream)
 #   4. write the Olla gateway vhost when OLLA_DOMAIN is set
-#   5. reject unknown HTTPS hostnames (ssl_reject_handshake default)
-#   6. reload nginx
+#   5. write the Fluxer vhost when FLUXER_DOMAIN is set (proxy mode on
+#      127.0.0.1:FLUXER_PORT; the shared sitesCert wildcard covers the name)
+#   6. reject unknown HTTPS hostnames (ssl_reject_handshake default)
+#   7. reload nginx
 #
 # TLS model: Snikket's cert-manager is the single ACME owner for the Snikket
 # hostnames; nginx reuses those certs (no certbot for these names), so the two
 # ACME clients can never fight over HTTP-01. certbot owns the gateway name.
 #
-# Required env: SNIKKET_DOMAIN
+# Required env: (none — every platform is optional)
+#   SNIKKET_DOMAIN (optional; Snikket vhost only when non-empty)
 #   SNIKKET_TWEAK_HTTP_PORT (5080) SNIKKET_TWEAK_HTTPS_PORT (5443)
 #   WG_IFACE (for DNAT strip)      DNAT_TARGETS (default 10.0.1.2)
 #   SNIKKET_SERVER_CONTAINER (snikket)
 #   OLLA_DOMAIN (optional)  OLLA_PORT (40114)
-
-need SNIKKET_DOMAIN
+#   SITES_CERT (shared wildcard cert name; the Olla vhost falls back to it)
+#   FLUXER_DOMAIN (optional; Fluxer vhost only when non-empty)
+#   FLUXER_PORT (8080)  FLUXER_CERT (defaults to SITES_CERT)
 
 # Session-cookie stripping map, shared with the app-rendered user-sites vhost.
 # Canonical copy: scripts/nginx/session-cookie-map.conf. This script is piped
@@ -112,8 +116,10 @@ PYEOF
 fi
 
 # ---------------------------------------------------------------------------
-# Snikket vhost
+# Snikket vhost (optional; only when SNIKKET_DOMAIN is set)
 # ---------------------------------------------------------------------------
+has_cert=0
+if [[ -n "${SNIKKET_DOMAIN:-}" ]]; then
 # Snikket cert-manager certs live in the snikket data volume on the host.
 cert_dir=""
 if cmd_exists docker && docker inspect "$container" >/dev/null 2>&1; then
@@ -124,7 +130,6 @@ fi
 site="snikket-${SNIKKET_DOMAIN%%.*}"
 vhost="/etc/nginx/sites-available/${site}"
 tmp="$(mktemp)"
-has_cert=0
 [[ -n "$cert_dir" && -f "$cert_dir/fullchain.pem" && -f "$cert_dir/privkey.pem" ]] && has_cert=1
 
 {
@@ -193,6 +198,19 @@ else
 fi
 rm -f "$tmp"
 [[ -e "/etc/nginx/sites-enabled/${site}" ]] || ln -s "$vhost" "/etc/nginx/sites-enabled/${site}"
+# Retire the old certbot-managed vhost for the same names (it conflicts on
+# server_name and would shadow this one). Only a symlink is removed; the file
+# stays in sites-available.
+for legacy_snikket in "${SNIKKET_DOMAIN}" "${SNIKKET_DOMAIN}.conf"; do
+  [[ "$legacy_snikket" == "$site" ]] && continue
+  if [[ -L "/etc/nginx/sites-enabled/${legacy_snikket}" ]]; then
+    rm -f "/etc/nginx/sites-enabled/${legacy_snikket}"
+    log "retired legacy nginx vhost symlink: ${legacy_snikket}"
+  fi
+done
+else
+  log "no SNIKKET_DOMAIN; skipping the Snikket vhost"
+fi
 
 # ---------------------------------------------------------------------------
 # Olla LLM gateway vhost (optional; present only when OLLA_DOMAIN is set)
@@ -208,11 +226,28 @@ if [[ -n "${olla_domain}" ]]; then
   mkdir -p /var/www/certbot
   osite="olla-${olla_domain%%.*}"
   ovhost="/etc/nginx/sites-available/${osite}"
-  has_ocert=0
+  # Cert: a per-name certbot cert when one exists, otherwise the shared
+  # wildcard (sitesCert) -- but only when that cert actually covers this name
+  # (its SANs include *.parent-of-olla_domain). Without a covering cert, stay
+  # HTTP-only rather than emit a 443 block pointing at a missing/foreign cert
+  # (which would fail `nginx -t` or serve a name mismatch).
+  olla_cert=""
   if [[ -f "/etc/letsencrypt/live/${olla_domain}/fullchain.pem" && \
         -f "/etc/letsencrypt/live/${olla_domain}/privkey.pem" ]]; then
-    has_ocert=1
+    olla_cert="${olla_domain}"
+  elif [[ -n "${SITES_CERT:-}" && -f "/etc/letsencrypt/live/${SITES_CERT}/fullchain.pem" && \
+          -f "/etc/letsencrypt/live/${SITES_CERT}/privkey.pem" ]]; then
+    olla_parent="${olla_domain#*.}"
+    if cmd_exists openssl && \
+       openssl x509 -in "/etc/letsencrypt/live/${SITES_CERT}/fullchain.pem" -noout -text 2>/dev/null \
+         | grep -q "DNS:\*\.${olla_parent}\b"; then
+      olla_cert="${SITES_CERT}"
+    else
+      log "shared cert ${SITES_CERT} does not cover ${olla_domain} (no DNS:*.${olla_parent} SAN); staying HTTP-only"
+    fi
   fi
+  has_ocert=0
+  [[ -n "$olla_cert" ]] && has_ocert=1
   tmp="$(mktemp)"
   {
     cat <<EOF
@@ -241,8 +276,8 @@ server {
     listen [::]:443 ssl;
     server_name ${olla_domain};
 
-    ssl_certificate     /etc/letsencrypt/live/${olla_domain}/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/${olla_domain}/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/live/${olla_cert}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${olla_cert}/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
 
     # Legacy OpenAI paths, which is what the agents and the app call.
@@ -300,6 +335,102 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
+# Fluxer vhost (optional; present only when FLUXER_DOMAIN is set)
+# ---------------------------------------------------------------------------
+# Fluxer runs in proxy mode on 127.0.0.1:${fluxer_port} (plain HTTP); nginx
+# terminates TLS with the shared wildcard cert and proxies everything,
+# including the gateway WebSocket. Requirements from the Fluxer operator docs:
+#   * pass WebSockets/paths/query strings unchanged
+#   * overwrite X-Forwarded-For with the peer address (never append)
+#   * accept bodies up to 512 MiB
+#   * keep idle connections open for an hour
+#   * add no Content-Security-Policy header (Fluxer sends its own)
+fluxer_domain="${FLUXER_DOMAIN:-}"
+fluxer_port="${FLUXER_PORT:-8080}"
+fluxer_cert="${FLUXER_CERT:-${SITES_CERT:-}}"
+if [[ -n "$fluxer_domain" ]]; then
+  [[ -n "$fluxer_cert" ]] || fail "FLUXER_CERT (the shared TLS cert name, from the instance's sitesCert) is required for the Fluxer vhost"
+  # The HTTPS block is only emitted when the shared cert exists (same rule as
+  # the Olla vhost): a 443 server referencing a missing cert makes `nginx -t`
+  # fail, which would leave a broken vhost enabled and block every reload.
+  has_fcert=0
+  if [[ -f "/etc/letsencrypt/live/${fluxer_cert}/fullchain.pem" && \
+        -f "/etc/letsencrypt/live/${fluxer_cert}/privkey.pem" ]]; then
+    has_fcert=1
+  fi
+  mkdir -p /var/www/certbot
+  # WebSocket upgrade map (idempotent; shared file under conf.d).
+  write_file /etc/nginx/conf.d/kunguru-fluxer-upgrade.conf <<'MAP'
+map $http_upgrade $fluxer_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+MAP
+  fsite="fluxer-${fluxer_domain%%.*}"
+  fvhost="/etc/nginx/sites-available/${fsite}"
+  tmp="$(mktemp)"
+  {
+    cat <<EOF
+# Fluxer (${fluxer_domain}) behind nginx -- managed by kunguru bootstrap.
+# Fluxer runs in proxy mode on 127.0.0.1:${fluxer_port}; nginx terminates TLS.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${fluxer_domain};
+
+    location /.well-known/acme-challenge/ { root /var/www/certbot; }
+    location / { return 301 https://\$host\$request_uri; }
+}
+EOF
+    if (( has_fcert )); then
+      cat <<EOF
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name ${fluxer_domain};
+
+    ssl_certificate     /etc/letsencrypt/live/${fluxer_cert}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${fluxer_cert}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location / {
+        proxy_pass http://127.0.0.1:${fluxer_port};
+        proxy_http_version 1.1;
+        proxy_set_header Host              \$host;
+        proxy_set_header Upgrade           \$http_upgrade;
+        proxy_set_header Connection        \$fluxer_connection_upgrade;
+        proxy_set_header X-Forwarded-For   \$remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        client_max_body_size 512m;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_request_buffering off;
+        proxy_buffering off;
+    }
+}
+EOF
+    fi
+  } >"$tmp"
+  if [[ -f "$fvhost" ]] && cmp -s "$fvhost" "$tmp"; then
+    log "nginx fluxer vhost unchanged"
+  else
+    install -m 0644 -o root -g root "$tmp" "$fvhost"
+    log "wrote nginx fluxer vhost: ${fvhost}"
+  fi
+  rm -f "$tmp"
+  [[ -e "/etc/nginx/sites-enabled/${fsite}" ]] || ln -s "$fvhost" "/etc/nginx/sites-enabled/${fsite}"
+  if (( has_fcert )); then
+    log "nginx fluxer vhost: HTTPS enabled (${fluxer_cert})"
+  else
+    log "nginx fluxer vhost: HTTP only (no cert /etc/letsencrypt/live/${fluxer_cert}/); rerun once it exists"
+  fi
+else
+  log "no FLUXER_DOMAIN; skipping the Fluxer vhost"
+  rm -f /etc/nginx/conf.d/kunguru-fluxer-upgrade.conf
+fi
+
+# ---------------------------------------------------------------------------
 # Unknown-HTTPS-host rejection (avoids exposing Snikket certs to random SNI).
 # ---------------------------------------------------------------------------
 reject_site="/etc/nginx/sites-available/kunguru-reject-https"
@@ -327,7 +458,9 @@ nginx -t
 systemctl reload nginx
 log "nginx reloaded"
 
-if (( has_cert )); then
+if [[ -z "${SNIKKET_DOMAIN:-}" ]]; then
+  log "ensure-nginx complete (no Snikket)"
+elif (( has_cert )); then
   log "ensure-nginx complete: HTTPS enabled for ${SNIKKET_DOMAIN} (+groups./share.)"
 else
   log "ensure-nginx complete: HTTP only (waiting on Snikket certs at ${cert_dir:-<unknown>}); rerun once they exist"

@@ -48,6 +48,53 @@ else
   log "snikket docker-compose.yml present (adopting)"
 fi
 
+# --- file-descriptor headroom for Prosody ---
+# Docker's default nofile soft limit (1024) is far too low for a multi-tenant
+# XMPP server. Under a reconnect storm (every tenant's agent retrying at once)
+# Prosody exhausts it, logs "Too many open files", and its IPv4 c2s listener on
+# :5222 silently disappears: established sessions keep working while every new
+# IPv4 connection is refused, so agents that restart can never come back and
+# nothing is logged client-side. Raise the limit on the services (idempotent;
+# `compose up -d` recreates only the containers whose config changed).
+if cmd_exists python3; then
+  ulimits_state="$(python3 - "${compose_file}" <<'PY'
+import re, sys
+path = sys.argv[1]
+lines = open(path).read().splitlines()
+ulimits = ["    ulimits:", "      nofile:", "        soft: 65536", "        hard: 65536"]
+# Only the `services:` section: `volumes:` entries share the two-space indent.
+svc = next((i for i, l in enumerate(lines) if re.match(r'^services:\s*$', l)), None)
+if svc is None:
+    print('ok')
+    sys.exit(0)
+end_svc = next((i for i, l in enumerate(lines)
+                if i > svc and re.match(r'^[A-Za-z_][\w.-]*:\s*$', l)), len(lines))
+hdr = [i for i, l in enumerate(lines)
+       if svc < i < end_svc and re.match(r'^  [A-Za-z0-9_.-]+:\s*$', l)]
+changed = False
+for start in reversed(hdr):
+    end = next((h for h in hdr if h > start), end_svc)
+    if any(re.match(r'^\s+ulimits:', l) for l in lines[start:end]):
+        continue
+    ins = end
+    while ins > start + 1 and (lines[ins - 1].strip() == '' or not lines[ins - 1].startswith(' ')):
+        ins -= 1
+    lines[ins:ins] = ulimits
+    changed = True
+if changed:
+    open(path, 'w').write('\n'.join(lines) + '\n')
+print('changed' if changed else 'ok')
+PY
+)"
+  if [[ "${ulimits_state}" == "changed" ]]; then
+    log "raised nofile ulimits in ${compose_file}"
+  else
+    log "compose ulimits already raised"
+  fi
+else
+  warn "python3 missing; cannot converge compose nofile ulimits"
+fi
+
 # --- snikket.conf (converge managed keys; keep the file otherwise intact) ---
 conf="${conf_dir}/snikket.conf"
 write_file "${conf}" <<EOF

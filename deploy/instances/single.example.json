@@ -4,21 +4,36 @@
   "acmeEmail": "admin@example.net",
   "sitesCert": "kunguru-sites",
   "gatewayWgIp": "",
-  "snikketHost": "solo",
   "gatewayHost": "solo",
+  "snikket": {
+    "host": "solo",
+    "domain": "chat.example.net"
+  },
   "sshUser": "kunguru",
-  "xmppDomain": "chat.example.net",
   "llm": {
     "apiUrl": "http://127.0.0.1:40114",
     "baseUrl": "https://llm.example.net/v1",
-    "providers": ["local"],
+    "providers": [
+      "local"
+    ],
     "model": "default-model",
     "reasoningEffort": "low",
     "keysFile": "/etc/olla/keys.yaml",
-    "keyPolicy": { "maxConcurrent": 16, "requestsPerMinute": 600, "tokensPerDay": 0 }
+    "keyPolicy": {
+      "maxConcurrent": 16,
+      "requestsPerMinute": 600,
+      "tokensPerDay": 0
+    }
   },
   "hosts": [
-    { "name": "solo", "role": "admin", "sshTarget": "localhost" }
+    {
+      "name": "solo",
+      "role": "admin",
+      "sshTarget": "localhost"
+    }
   ],
-  "runtime": { "port": 3030, "host": "127.0.0.1" }
+  "runtime": {
+    "port": 3030,
+    "host": "127.0.0.1"
+  }
 }

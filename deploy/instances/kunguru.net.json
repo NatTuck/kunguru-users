@@ -5,10 +5,10 @@
   "sitesCert": "kunguru-sites",
   "docsSite": "docs",
   "gatewayWgIp": "10.10.1.1",
-  "snikketHost": "drongo",
   "gatewayHost": "drongo",
   "sshUser": "kunguru",
-  "xmppDomain": "chat.kunguru.net",
+  "snikket": { "host": "drongo", "domain": "chat.kunguru.net" },
+  "fluxer": { "host": "drongo", "domain": "fluxer.kunguru.net" },
   "llm": {
     "apiUrl": "http://127.0.0.1:40114",
     "baseUrl": "https://llm.kunguru.net/v1",

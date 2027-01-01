@@ -518,33 +518,64 @@ if [[ "$action" != "repair" ]]; then
   run_as_user 'systemctl --user enable hermes-gateway' >/dev/null 2>&1 || true
 fi
 
-# --- XMPP reconnect-loop watchdog (user timer) ---
-# After an established XMPP session drops, the plugin's in-process reconnect can
-# wedge: it authenticates, then the resource-bind IQ never gets a usable reply,
-# and the gateway retries every ~10s forever. Only a fresh gateway process
-# recovers, so install a small user timer that detects the loop and restarts the
-# unit. The script is embedded because the transport ships a single script over
-# stdin (`sudo bash -s`); a sibling file would not exist on the target.
+# --- XMPP adapter watchdog (user timer) ---
+# The plugin has two ways of wedging, and only a fresh gateway process recovers
+# from either:
+#   1. reconnect loop - after a session drops, the in-process reconnect
+#      authenticates but never completes resource binding; the gateway logs
+#      xmpp_connect_timeout / xmpp_connection_lost / IqTimeout:.*<bind> every
+#      ~10s forever.
+#   2. dead transport - the unit is active and the adapter still believes it is
+#      connected, but the process holds no established socket to the XMPP
+#      server (e.g. the server's c2s listener is gone and new connects are
+#      refused). Nothing is logged at all in this state.
+# The script is embedded because the transport ships a single script over stdin
+# (`sudo bash -s`); a sibling file would not exist on the target.
 install -d "${home}/.hermes/bin" "${home}/.config/systemd/user"
 cat > "${home}/.hermes/bin/hermes-xmpp-watchdog.sh" <<'WATCHDOG'
 #!/usr/bin/env bash
-# Restart the Hermes gateway when its XMPP adapter is stuck in a reconnect
-# loop. Known failure mode: after an established session drops, the plugin's
-# in-process reconnect authenticates but never completes resource binding, so
-# slixmpp logs a bind IqTimeout and the gateway logs "xmpp_connection_lost"
-# every ~10s indefinitely. Only a fresh process binds cleanly, so detect the
-# loop and let systemd restart the unit.
+# Restart the Hermes gateway when its XMPP adapter is wedged.
+#
+# Detects both failure modes:
+#   1. reconnect loop - counted from the gateway's OWN log
+#      (~/.hermes/logs/gateway.log). The user journal is NOT readable by a
+#      tenant (no systemd-journal group), so journalctl returns nothing and a
+#      journal-based check silently never fires.
+#   2. dead transport - unit active, but the gateway process holds no
+#      established socket to the XMPP endpoint. The adapter logs
+#      "✓ xmpp connected" and then delivers nothing, so this is the only
+#      externally visible signal.
 #
 # Installed and enabled as a user timer by scripts/hermes/ensure.sh.
 set -euo pipefail
 
 UNIT="hermes-gateway"
-WINDOW="${HERMES_XMPP_WATCHDOG_WINDOW:-10 min ago}"
+WINDOW_MIN="${HERMES_XMPP_WATCHDOG_WINDOW_MIN:-10}"
 THRESHOLD="${HERMES_XMPP_WATCHDOG_THRESHOLD:-6}"
 COOLDOWN="${HERMES_XMPP_WATCHDOG_COOLDOWN:-600}"
-STATE="${HERMES_HOME:-$HOME/.hermes}/xmpp-watchdog.state"
+MIN_UPTIME="${HERMES_XMPP_WATCHDOG_MIN_UPTIME:-300}"
+HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+STATE="${HERMES_HOME}/xmpp-watchdog.state"
+LOG="${HERMES_HOME}/logs/gateway.log"
+ENV_FILE="${HERMES_HOME}/.env"
 
 systemctl --user is-active --quiet "$UNIT" || exit 0
+
+# Only watch agents that actually have the XMPP platform configured.
+jid=""
+host=""
+port=5222
+if [[ -r "$ENV_FILE" ]]; then
+  jid="$(sed -n 's/^XMPP_JID=//p' "$ENV_FILE" | tail -1)"
+  host="$(sed -n 's/^XMPP_HOST=//p' "$ENV_FILE" | tail -1)"
+  p="$(sed -n 's/^XMPP_PORT=//p' "$ENV_FILE" | tail -1)"
+  [[ "$p" =~ ^[0-9]+$ ]] && port="$p"
+fi
+[[ -n "$jid" ]] || exit 0
+if [[ -z "$host" ]]; then
+  host="${jid#*@}"
+  host="${host%%/*}"
+fi
 
 now=$(date +%s)
 last=0
@@ -556,11 +587,37 @@ if (( now - last < COOLDOWN )); then
   exit 0
 fi
 
-count=$(journalctl --user -u "$UNIT" --since "$WINDOW" --no-pager 2>/dev/null \
-  | grep -cE "xmpp_connection_lost|xmpp_connect_timeout|IqTimeout:.*<bind" || true)
+reason=""
 
-if (( count >= THRESHOLD )); then
-  echo "hermes-xmpp-watchdog: ${count} XMPP reconnect failures in the last '${WINDOW}'; restarting ${UNIT}"
+# 1. reconnect loop, from the gateway's own log.
+if [[ -r "$LOG" ]]; then
+  since="$(date -d "-${WINDOW_MIN} min" '+%Y-%m-%d %H:%M:%S')"
+  count="$(awk -v s="$since" '$0 >= s' "$LOG" 2>/dev/null \
+    | grep -cE "xmpp_connection_lost|xmpp_connect_timeout|IqTimeout:.*<bind>" || true)"
+  if (( count >= THRESHOLD )); then
+    reason="${count} XMPP reconnect failures in the last ${WINDOW_MIN} min"
+  fi
+fi
+
+# 2. dead transport: active long enough to have connected, yet no socket to the
+#    XMPP endpoint. Guards against killing a process that is still starting.
+if [[ -z "$reason" && -n "$host" ]]; then
+  pid="$(systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null || echo 0)"
+  uptime_s="$(systemctl --user show -p ActiveEnterTimestampMonotonic --value "$UNIT" 2>/dev/null || echo 0)"
+  if [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 0 )) && [[ "$uptime_s" =~ ^[0-9]+$ ]]; then
+    boot_mono="$(awk '{print $1}' /proc/uptime | cut -d. -f1)"
+    started_ago=$(( boot_mono - uptime_s / 1000000 ))
+    if (( started_ago > MIN_UPTIME )); then
+      if ! ss -tnp state established 2>/dev/null | grep "pid=${pid}," \
+           | grep -qE ":${port}[[:space:]]"; then
+        reason="no established socket to ${host}:${port} although the adapter reports connected"
+      fi
+    fi
+  fi
+fi
+
+if [[ -n "$reason" ]]; then
+  echo "hermes-xmpp-watchdog: ${reason}; restarting ${UNIT}"
   printf '%s\n' "$now" > "$STATE"
   systemctl --user restart "$UNIT"
 fi

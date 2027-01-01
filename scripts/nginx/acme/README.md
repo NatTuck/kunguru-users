@@ -1,14 +1,16 @@
 # ACME / TLS for account and static-site hosts
 
 The account/site vhost (`kunguru-user-sites`), the admin app vhost
-(`kunguru-users`), and the gateway vhost (`olla-llm`) all reuse one cert,
+(`kunguru-users`), the gateway vhost (`olla-llm`), and the Fluxer vhost
+(`fluxer-<label>`, e.g. `fluxer-fluxer`) all reuse one cert,
 `/etc/letsencrypt/live/<sitesCert>/`, issued and renewed here.
 
 ## What it covers
 
 ```
-*.kunguru.net          users. (app), llm. (gateway), <account>.,
-                       <account>-dev., <account>-agent., <label>. (static sites)
+*.kunguru.net          users. (app), llm. (gateway), fluxer. (Fluxer),
+                       <account>., <account>-dev., <account>-agent.,
+                       <label>. (static sites)
 *.users.kunguru.net    only for the retired-host redirect (drop with it)
 ```
 

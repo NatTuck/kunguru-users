@@ -162,7 +162,7 @@ App slots (per account):
 - Provisioning installs two **user units**: `app.service` →
   `WorkingDirectory=%h/.local/apps/app`, `PORT=12000+id`, `HOST=<bind>`;
   `app-dev.service` → `~/.local/apps/app-dev`, `PORT=13000+id`. Both are
-  enabled at boot; `ConditionPathIsExecutable=%h/.local/apps/<slot>/run` keeps a
+  enabled at boot; `ConditionFileIsExecutable=%h/.local/apps/<slot>/run` keeps a
   slot inactive (not failed) until the account provides the convention start
   script.
 - The units are user units: the app drives them as root through the account's

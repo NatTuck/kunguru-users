@@ -15,6 +15,7 @@ import {
 } from "@heroui/react";
 import type { Key } from "@heroui/react";
 import { useAuthStore } from "./authStore";
+import { useConfigStore } from "./configStore";
 import { useHostsStore } from "./hostsStore";
 import { useUsersStore } from "./usersStore";
 import { get, post } from "./api";
@@ -707,6 +708,8 @@ function RevealModal({
 }) {
   const [copied, setCopied] = useState(false);
   const prov = reveal.provisioning;
+  // XMPP (Snikket) is an optional platform; only mention it when configured.
+  const hasXmpp = Boolean(useConfigStore((s) => s.config?.xmppDomain));
   const title =
     reveal.kind === "create"
       ? `User created — ${reveal.user.username}`
@@ -741,14 +744,18 @@ function RevealModal({
             <Spinner size="sm" />
             {isUpdate
               ? "Updating the agent to the stable release + PM environment… this can take several minutes. It keeps running if you close this, and updates here and in the user list."
-              : "Provisioning Linux + XMPP + Hermes… this can take several minutes. It keeps running if you close this, and updates automatically here and in the user list."}
+              : `Provisioning ${hasXmpp ? "Linux + XMPP + Hermes" : "Linux + Hermes"}… this can take several minutes. It keeps running if you close this, and updates automatically here and in the user list.`}
             Use <strong>View log</strong> for live step output.
           </div>
         ) : prov?.ok ? (
           <Alert status="success">
             <Alert.Content>
               <Alert.Description>
-                {isUpdate ? "Agent update succeeded." : "Provisioning succeeded (Linux + XMPP)."}
+                {isUpdate
+                  ? "Agent update succeeded."
+                  : hasXmpp
+                    ? "Provisioning succeeded (Linux + XMPP)."
+                    : "Provisioning succeeded (Linux)."}
               </Alert.Description>
             </Alert.Content>
           </Alert>
