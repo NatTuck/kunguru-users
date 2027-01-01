@@ -157,16 +157,19 @@ export async function fluxerFindUserByUsername(
 }
 
 /**
- * Look up a Fluxer user by id (`GET /admin/users/:id`). Returns null for a 404
- * (no such account) and rethrows every other failure, like the username lookup.
+ * Look up a Fluxer user by id (`GET /admin/users/:id`). The API answers with
+ * `{ users: [...] }` (an empty array for an unknown id), not a bare user.
+ * Returns null for 404 / an empty list and rethrows every other failure, like
+ * the username lookup.
  */
 export async function fluxerGetUserById(id: string): Promise<FluxerUser | null> {
   try {
-    const data = await fluxerRequest<{ user?: FluxerAdminUser }>(
+    const data = await fluxerRequest<{ users?: FluxerAdminUser[] }>(
       "GET",
       `/admin/users/${encodeURIComponent(id)}`,
     );
-    return data.user ? toFluxerUser(data.user) : null;
+    const hit = (data.users ?? [])[0];
+    return hit ? toFluxerUser(hit) : null;
   } catch (err) {
     if (err instanceof FluxerApiError && err.status === 404) return null;
     throw err;

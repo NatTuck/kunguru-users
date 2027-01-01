@@ -213,8 +213,9 @@ export const SCHEMA = `
   );
 
   -- Lazy external-password sync bookkeeping: for each (user, platform) the
-  -- sha256 of the kunguru password last pushed to that platform's account.
-  -- A missing row or a hash that differs from users.password_hash means the
+  -- app password hash (users.password_hash, argon2) last pushed to that
+  -- platform's account. A missing row or a hash that differs from
+  -- users.password_hash means the
   -- platform is out of step with the app and the next login (or an explicit
   -- change/reset) re-pushes the shared password. See server/password-sync.ts.
   CREATE TABLE IF NOT EXISTS password_sync (
@@ -1192,10 +1193,11 @@ export function listFluxerAccounts(db: Database.Database): FluxerAccountRow[] {
 
 // --- Lazy external-password sync markers ---
 //
-// `synced_hash` is the sha256 (hex) of the kunguru password last pushed to that
-// platform's account for the user. A row that matches users.password_hash means
-// the platform is in sync; a missing row or a different hash means the platform
-// is stale and the shared password must be pushed again.
+// `synced_hash` is the app password hash (users.password_hash, argon2) last
+// pushed to that platform's account for the user. A row that matches
+// users.password_hash means the platform is in sync; a missing row or a
+// different hash means the platform is stale and the shared password must be
+// pushed again.
 
 export type SyncPlatform = "snikket" | "fluxer";
 

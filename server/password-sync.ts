@@ -28,8 +28,8 @@ import {
   getFluxerAccount,
   getPasswordSync,
   getAccountForUser,
+  getUserById,
   listPasswordSync,
-  setPasswordSync,
   type User,
   type SyncPlatform,
 } from "./db";
@@ -48,15 +48,21 @@ export interface PlatformSyncDef {
  * each. A platform is included only when it is enabled in the instance config
  * AND the user actually has an identity there:
  *   - snikket: the user has a provisioned `accounts` row (a Snikket account is
- *     created for every provisioned tenant while XMPP is on)
+ *     created for every provisioned tenant while XMPP is on). Note that
+ *     getAccountForUser matches pending/failed accounts too — intentional: a
+ *     login of a half-provisioned user still runs the snikket step, which is
+ *     idempotent and only sets the password.
  *   - fluxer: the user has a `fluxer_accounts` mapping (one Fluxer account per
  *     individual kunguru user)
- * Groups never get external accounts, so they are never included.
+ * Only individual users (`users.kind = 'user'`) are considered: groups have
+ * `accounts` rows (provisionGroup) but never get external accounts.
  */
 export function platformsForUser(
   db: ReturnType<typeof getDb>,
   userId: number,
 ): PlatformSyncDef[] {
+  const row = getUserById(db, userId);
+  if (!row || row.kind !== "user") return [];
   const out: PlatformSyncDef[] = [];
   if (XMPP_DOMAIN && getAccountForUser(db, userId)) {
     out.push({ platform: "snikket", stepName: "snikket-password" });
@@ -101,6 +107,43 @@ export function platformsNeedingSync(
   return selectPlatformsNeedingSync(platforms, markers, currentPasswordHash);
 }
 
+/** How often the Fluxer `has_password` probe may run per user (login path). */
+export const FLUXER_PROBE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Parse a sqlite `datetime('now')` TEXT value ("YYYY-MM-DD HH:MM:SS", UTC) to
+ * epoch milliseconds; NaN when unparseable. `new Date("YYYY-MM-DD HH:MM:SS")`
+ * is implementation-defined (local time in some engines), so build it as UTC
+ * explicitly.
+ */
+export function parseSqliteUtc(text: string | null | undefined): number {
+  if (!text) return NaN;
+  const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/.exec(text);
+  if (!m) return NaN;
+  return Date.parse(`${m[1]}T${m[2]}Z`);
+}
+
+/**
+ * Pure decision: should the Fluxer `has_password` probe run on this login?
+ * Fluxer writes an admin audit entry for every admin read (a 200/min lookup
+ * bucket), so the probe is throttled rather than run on every login: it runs
+ * only when the marker is missing, or when the marker was written more than
+ * FLUXER_PROBE_INTERVAL_MS ago. It never runs when Fluxer is already going to
+ * be synced (the marker mismatch already put it in the list).
+ */
+export function shouldProbeFluxer(opts: {
+  fluxerMapped: boolean;
+  alreadyNeeded: boolean;
+  markerSyncedAt: string | null | undefined;
+  now?: number;
+}): boolean {
+  if (!opts.fluxerMapped || opts.alreadyNeeded) return false;
+  const syncedAt = parseSqliteUtc(opts.markerSyncedAt);
+  if (!Number.isFinite(syncedAt)) return true;
+  const now = opts.now ?? Date.now();
+  return now - syncedAt >= FLUXER_PROBE_INTERVAL_MS;
+}
+
 /**
  * Apply the Fluxer `has_password` probe to a computed "needs sync" list.
  * Pure decision (so it is testable): when the marker says Fluxer is in sync but
@@ -134,6 +177,22 @@ export interface LazySyncResult {
 // same password twice (and the second would race the first's job).
 const inFlightLazy = new Set<number>();
 
+/** Injectable deps so the lazy sync can be tested without real hosts. */
+export interface LazySyncDeps {
+  /** Push the password (default: syncPlatformPasswords). */
+  push?: (opts: {
+    user: Pick<User, "id" | "username">;
+    password: string;
+    passwordHash: string;
+    onlyPlatforms: SyncPlatform[];
+  }) => Promise<{ jobId: number; status: string; failedStep?: string }>;
+  /** Probe the Fluxer account's has_password (default: fluxerAccountHasPassword). */
+  probe?: (
+    db: ReturnType<typeof getDb>,
+    userId: number,
+  ) => Promise<boolean | undefined>;
+}
+
 /**
  * The lazy on-login sync: pushes the shared password to every external
  * identity of the user whose marker is missing or stale, then records the
@@ -147,19 +206,28 @@ export async function syncPasswordForUser(
   user: Pick<User, "id" | "username">,
   password: string,
   currentPasswordHash: string,
+  deps: LazySyncDeps = {},
 ): Promise<LazySyncResult> {
   let needed = platformsNeedingSync(db, user.id, currentPasswordHash);
   // The marker is the cheap answer, but it can be wrong in one direction: a
   // Fluxer account can exist with no password while the marker claims in-sync
   // (an account created by a repair/reconcile before the marker was written).
-  // One admin API GET per login (loopback) is cheap, so probe and fill the gap.
-  if (!needed.some((p) => p.platform === "fluxer")) {
-    const hasPassword = await fluxerAccountHasPassword(db, user.id);
-    needed = applyFluxerProbe(
-      needed,
-      platformsForUser(db, user.id),
-      hasPassword,
+  // Fluxer records an admin audit entry per read, so the probe is throttled to
+  // once per FLUXER_PROBE_INTERVAL_MS (or when the marker is missing).
+  const platforms = platformsForUser(db, user.id);
+  const fluxerMarker = getPasswordSync(db, user.id, "fluxer");
+  if (
+    shouldProbeFluxer({
+      fluxerMapped: platforms.some((p) => p.platform === "fluxer"),
+      alreadyNeeded: needed.some((p) => p.platform === "fluxer"),
+      markerSyncedAt: fluxerMarker?.synced_at ?? null,
+    })
+  ) {
+    const hasPassword = await (deps.probe ?? fluxerAccountHasPassword)(
+      db,
+      user.id,
     );
+    needed = applyFluxerProbe(needed, platforms, hasPassword);
   }
   if (needed.length === 0) {
     return { synced: [], failed: [], skipped: true };
@@ -169,10 +237,10 @@ export async function syncPasswordForUser(
   }
   inFlightLazy.add(user.id);
   try {
-    const result = await syncPlatformPasswords({
+    const push = deps.push ?? ((o) => syncPlatformPasswords({ ...o, createdBy: null }));
+    const result = await push({
       user: { id: user.id, username: user.username },
       password,
-      createdBy: null,
       // The hash matching the plaintext being pushed: runJob records the
       // password_sync markers with it for the steps that actually pushed.
       passwordHash: currentPasswordHash,
@@ -182,10 +250,22 @@ export async function syncPasswordForUser(
     if (result.status !== "succeeded") {
       // A partial run may have pushed one platform and failed another; runJob
       // wrote markers only for the steps that succeeded, so the failed one
-      // stays stale and is retried next login.
+      // stays stale and is retried next login. Name only the platforms that
+      // actually failed when the job reports which step broke; otherwise treat
+      // every needed platform as failed.
+      const failedPlatforms = result.failedStep
+        ? needed
+            .filter((p) => p.stepName === result.failedStep)
+            .map((p) => p.platform)
+        : [];
+      const failed =
+        failedPlatforms.length > 0 ? failedPlatforms : needed.map((p) => p.platform);
+      const synced = needed
+        .map((p) => p.platform)
+        .filter((p) => !failed.includes(p));
       return {
-        synced: [],
-        failed: needed.map((p) => p.platform),
+        synced,
+        failed,
         skipped: false,
         error: `password sync job ${result.jobId} failed${result.failedStep ? ` at ${result.failedStep}` : ""}`,
       };
@@ -201,24 +281,6 @@ export async function syncPasswordForUser(
     };
   } finally {
     inFlightLazy.delete(user.id);
-  }
-}
-
-/**
- * Record a successful explicit push: the caller has just set the user's app
- * password to the given hash and pushed the matching plaintext to the enabled
- * platforms, so every platform the user has an identity on is now in sync.
- * (Explicit flows push to all enabled platforms, not only the "needed" ones.)
- */
-export function markPasswordSynced(
-  db: ReturnType<typeof getDb>,
-  userId: number,
-  passwordHash: string,
-  platforms?: SyncPlatform[],
-): void {
-  const list = platforms ?? platformsForUser(db, userId).map((p) => p.platform);
-  for (const platform of list) {
-    setPasswordSync(db, userId, platform, passwordHash);
   }
 }
 

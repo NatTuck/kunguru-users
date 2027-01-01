@@ -220,9 +220,10 @@ interface RunJobOpts {
   // Force the tenant Snikket step to (re)set the password even when the account
   // already exists (explicit reset / enable after disable randomized it).
   forceTenantPassword?: boolean;
-  // The sha256 (hex) of the kunguru password in `password`, when the caller
-  // knows it. Any step that actually pushes a password records it in the
-  // password_sync markers (so a lazy login sync knows the platform is in sync).
+  // The app password hash (users.password_hash, argon2) matching `password`,
+  // when the caller knows it. Any step that actually pushes a password records
+  // it in the password_sync markers (so a lazy login sync knows the platform is
+  // in sync).
   // Omitted when the run carries no password (a repair converges without one).
   passwordHash?: string;
   createdBy: number | null;
@@ -554,7 +555,8 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
         ok &&
         s.def.name === "snikket-account" &&
         password &&
-        (opts.forceTenantPassword || /\bcreated\b|password updated/.test(output))
+        (opts.forceTenantPassword ||
+          /(account '[^']*' created|password updated)/.test(output))
       ) {
         // The tenant step only sets the password when the account is created
         // or forced; its log says which happened.
@@ -632,8 +634,9 @@ export function startStandardAccountProvision(opts: {
   createdBy: number | null;
   password?: string;
   forceTenantPassword?: boolean;
-  // sha256 of `password` (see RunJobOpts.passwordHash); create/enable pass it
-  // so the standard-account run records the password_sync markers.
+  // The users.password_hash value matching `password` (see
+  // RunJobOpts.passwordHash); create/enable pass it so the standard-account run
+  // records the password_sync markers.
   passwordHash?: string;
 }): { jobId: number } {
   if (inFlight.has(opts.user.id)) {

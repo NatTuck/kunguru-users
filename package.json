@@ -21,6 +21,7 @@
     "llm-backfill": "tsx server/llm-backfill.ts",
     "sites-reconcile": "tsx server/sites-reconcile.ts",
     "fluxer-reconcile": "tsx server/fluxer-reconcile.ts",
+    "password-sync": "tsx server/password-sync.ts",
     "hosts-prune": "tsx server/hosts-prune.ts"
   },
   "dependencies": {
