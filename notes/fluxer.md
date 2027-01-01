@@ -195,19 +195,18 @@ account — no separate "link" action.
   password and terminates the Fluxer sessions). Enable forces the new shared
   password.
 - Lazy password sync: the `password_sync` table records, per (user, platform),
-  the app password hash (users.password_hash) last pushed there. A marker that is
-  missing or differs from `users.password_hash` means that platform is stale,
-  and the user's next **login** pushes the shared password again (awaited, at
-  most 5 s, never failing the login; markers are written only for the steps
-  that actually set a password). For Fluxer the login also probes the account's
-  `has_password` flag and fills the gap when the marker says in sync but the
-  account has no password; Fluxer audits every admin read, so the probe is
-  throttled to once per 24 h per user (or when the marker is missing). Explicit
-  changes and resets
-  still push synchronously and record the markers themselves. `pnpm
-  password-sync` reports each user/platform as `in sync`, `needs sync` or `no
-  identity` (dry run, exits 1 on drift); `pnpm password-sync --forget
-  [username]` drops the markers so the next login re-pushes.
+  the app password hash (users.password_hash) last pushed there. A marker that
+  is missing or differs from `users.password_hash` means that platform is
+  stale, and the user's next **login** pushes the shared password again
+  (awaited, at most 5 s, never failing the login; markers are written only for
+  the steps that actually set a password). For Fluxer the login also probes the
+  account's `has_password` flag and fills the gap when the marker says in sync
+  but the account has no password; Fluxer audits every admin read, so the probe
+  is throttled to once per 24 h per user (or when the marker is missing).
+  Explicit changes and resets still push synchronously and record the markers
+  themselves. `pnpm password-sync` reports each user/platform as `in sync`,
+  `needs sync` or `no identity` (dry run, exits 1 on drift); `pnpm password-sync
+  --forget [username]` drops the markers so the next login re-pushes.
 - Reconcile: `pnpm fluxer-reconcile` (dry run by default) reports owners missing
   a Fluxer account, mapped rows whose Fluxer user is gone, and **extras** (Fluxer
   accounts with no kunguru owner). The admin account (`kunguru`, or any account

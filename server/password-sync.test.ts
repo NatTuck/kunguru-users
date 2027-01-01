@@ -513,9 +513,10 @@ test("syncPasswordForUser reports a partial failure per platform", async () => {
       push: async () => ({ jobId: 3, status: "failed", failedStep: "fluxer-password" }),
     },
   );
-  // snikket succeeded (its marker was written by the real run), fluxer failed.
+  // The job failed: fluxer is named as the failed platform and nothing is
+  // reported as synced (we cannot tell which steps completed from here).
   assert.deepEqual(res.failed, ["fluxer"]);
-  assert.deepEqual(res.synced, ["snikket"]);
+  assert.deepEqual(res.synced, []);
   assert.match(res.error ?? "", /fluxer-password/);
 });
 

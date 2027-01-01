@@ -208,35 +208,38 @@ export async function syncPasswordForUser(
   currentPasswordHash: string,
   deps: LazySyncDeps = {},
 ): Promise<LazySyncResult> {
-  let needed = platformsNeedingSync(db, user.id, currentPasswordHash);
-  // The marker is the cheap answer, but it can be wrong in one direction: a
-  // Fluxer account can exist with no password while the marker claims in-sync
-  // (an account created by a repair/reconcile before the marker was written).
-  // Fluxer records an admin audit entry per read, so the probe is throttled to
-  // once per FLUXER_PROBE_INTERVAL_MS (or when the marker is missing).
-  const platforms = platformsForUser(db, user.id);
-  const fluxerMarker = getPasswordSync(db, user.id, "fluxer");
-  if (
-    shouldProbeFluxer({
-      fluxerMapped: platforms.some((p) => p.platform === "fluxer"),
-      alreadyNeeded: needed.some((p) => p.platform === "fluxer"),
-      markerSyncedAt: fluxerMarker?.synced_at ?? null,
-    })
-  ) {
-    const hasPassword = await (deps.probe ?? fluxerAccountHasPassword)(
-      db,
-      user.id,
-    );
-    needed = applyFluxerProbe(needed, platforms, hasPassword);
-  }
-  if (needed.length === 0) {
-    return { synced: [], failed: [], skipped: true };
-  }
+  // Claim the user before the Fluxer probe: two simultaneous logins must not
+  // both run the admin GET (nor both push the password).
   if (inFlightLazy.has(user.id)) {
     return { synced: [], failed: [], skipped: true };
   }
   inFlightLazy.add(user.id);
+  let needed: PlatformSyncDef[] = [];
   try {
+    needed = platformsNeedingSync(db, user.id, currentPasswordHash);
+    // The marker is the cheap answer, but it can be wrong in one direction: a
+    // Fluxer account can exist with no password while the marker claims in-sync
+    // (an account created by a repair/reconcile before the marker was written).
+    // Fluxer records an admin audit entry per read, so the probe is throttled to
+    // once per FLUXER_PROBE_INTERVAL_MS (or when the marker is missing).
+    const platforms = platformsForUser(db, user.id);
+    const fluxerMarker = getPasswordSync(db, user.id, "fluxer");
+    if (
+      shouldProbeFluxer({
+        fluxerMapped: platforms.some((p) => p.platform === "fluxer"),
+        alreadyNeeded: needed.some((p) => p.platform === "fluxer"),
+        markerSyncedAt: fluxerMarker?.synced_at ?? null,
+      })
+    ) {
+      const hasPassword = await (deps.probe ?? fluxerAccountHasPassword)(
+        db,
+        user.id,
+      );
+      needed = applyFluxerProbe(needed, platforms, hasPassword);
+    }
+    if (needed.length === 0) {
+      return { synced: [], failed: [], skipped: true };
+    }
     const push = deps.push ?? ((o) => syncPlatformPasswords({ ...o, createdBy: null }));
     const result = await push({
       user: { id: user.id, username: user.username },
@@ -260,11 +263,10 @@ export async function syncPasswordForUser(
         : [];
       const failed =
         failedPlatforms.length > 0 ? failedPlatforms : needed.map((p) => p.platform);
-      const synced = needed
-        .map((p) => p.platform)
-        .filter((p) => !failed.includes(p));
+      // The job failed, so report nothing as synced: we cannot tell from here
+      // which steps completed (a step that never ran is not "synced").
       return {
-        synced,
+        synced: [],
         failed,
         skipped: false,
         error: `password sync job ${result.jobId} failed${result.failedStep ? ` at ${result.failedStep}` : ""}`,
