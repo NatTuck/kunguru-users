@@ -207,6 +207,40 @@ resolve_user_id() {
     | json_field "(next((u['id'] for u in (d.get('users') or []) if u.get('username') == '$1'), ''))"
 }
 
+# account_exists USERNAME: 0 when the account exists, else 1. Probes over the
+# operator socket with `fluxerd users reset-link`, which only succeeds for an
+# existing account; the minted link is discarded and no password is changed.
+account_exists() {
+  local url
+  url="$(compose_exec fluxerd users reset-link "$1" 2>/dev/null | tail -1 | tr -d '\r\n' || true)"
+  [[ "$url" == *"token="* ]]
+}
+
+# write_admin_env NAME: record NAME as the admin account in admin.env (0600)
+# and in the shell state, so the recorded name can never drift from the real
+# account again.
+write_admin_env() {
+  ( umask 077; printf 'FLUXER_ADMIN_USERNAME=%s\nFLUXER_ADMIN_PASSWORD=%s\n' "$1" "$admin_login_pw" > "$admin_env" )
+  chmod 0600 "$admin_env"
+  admin_env_user="$1"
+  admin_login_user="$1"
+}
+
+# full_admins: print "<username> <id>" for every account holding the `*` admin
+# ACL (one per line). Needs an admin session.
+full_admins() {
+  fluxer_http GET "${api}/admin/users?acl=*&limit=200" "" "$1" 2>/dev/null \
+    | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for u in d.get("users") or []:
+    print(u.get("username"), u.get("id"))
+'
+}
+
 # Probe the discovery document (/.well-known/fluxer, proxied to the API by the
 # edge) and print shell assignments describing the setup state:
 #   configured       1 once the admin finished setup (the wizard is retired)
@@ -336,9 +370,22 @@ fi
 # into it, so admin.env's password goes stale by design. A re-run therefore
 # never resets that password — a failed sign-in with the stored value is
 # expected and only matters when the API key has to be minted.
+#
+# It also never creates an admin account while any admin-ish account exists:
+# before creating it probes BOTH the recorded name and `kunguru`, so a stale
+# admin.env name cannot silently produce a second admin account.
 # ---------------------------------------------------------------------------
 if [[ -z "$session" ]]; then
   session="$(login_as "$admin_login_user" "$admin_login_pw" || true)"
+fi
+if [[ -z "$session" && "$admin_login_user" != "$admin_user" ]]; then
+  # The recorded name may be stale (a hyphenated name the first run wrote, or
+  # an account that was renamed): try the canonical admin name with the same
+  # stored password before giving up on a session.
+  session="$(login_as "$admin_user" "$admin_login_pw" || true)"
+  if [[ -n "$session" ]]; then
+    log "signed in as ${admin_user} (admin.env recorded ${admin_login_user})"
+  fi
 fi
 if [[ -z "$session" ]]; then
   # No password login: either the account does not exist (fresh volume with a
@@ -349,30 +396,44 @@ if [[ -z "$session" ]]; then
     log "ensure-fluxer complete: https://${domain}/ (admin: ${admin_user}, app key in ${api_key_env})"
     exit 0
   fi
-  # The app key has to be minted, which needs an admin session. Try to CREATE
-  # the admin over the operator socket: that only succeeds when the account is
-  # actually absent (a fresh volume with a stale admin.env, where creating the
-  # admin is right). If it fails the account exists with a password the app
-  # manages — never clobber it, fail loudly instead.
+  # The app key has to be minted, which needs an admin session. Only create an
+  # admin when NEITHER the recorded name NOR `kunguru` exists: if any admin-ish
+  # account is there it has a password the app may own, and creating a second
+  # one would leave two admins (the bug this guard exists for).
+  if account_exists "$admin_login_user"; then
+    fail "cannot sign in as ${admin_login_user} and the account exists (the app manages this account's password, so the bootstrap will not reset it); set the password via the operator socket (docker compose exec fluxer fluxerd users reset-link ${admin_login_user}) or restore ${api_key_env} from the app env, then re-run"
+  fi
+  if account_exists "$admin_user"; then
+    fail "cannot sign in as ${admin_login_user} and an account named ${admin_user} already exists; refusing to create a second admin account — reconcile the admin account by hand, then re-run"
+  fi
   reset_url="$(compose_exec fluxerd users create "$admin_user" --admin 2>/dev/null | tail -1 | tr -d '\r\n' || true)"
   if [[ -z "$reset_url" || "$reset_url" != *"token="* ]]; then
-    fail "cannot sign in as ${admin_user} and the account already exists (the app manages this account's password, so the bootstrap will not reset it); to mint the app's API key set the password via the operator socket (docker compose exec fluxer fluxerd users reset-link ${admin_user}) or restore ${api_key_env} from the app env, then re-run"
+    fail "the admin account ${admin_user} is missing and could not be created (fluxerd users create failed); fix the operator socket and re-run"
   fi
   reset_token="$(printf '%s' "$reset_url" | sed -n 's/.*[?&#]token=\([^&#]*\).*/\1/p')"
   session="$(fluxer_http POST "${api}/auth/reset" \
     "{\"token\":\"${reset_token}\",\"password\":\"${admin_login_pw}\"}" \
     | json_field "d.get('token','')" || true)"
   [[ -n "$session" ]] || fail "could not set the admin password via the reset link"
-  ( umask 077; printf 'FLUXER_ADMIN_USERNAME=%s\nFLUXER_ADMIN_PASSWORD=%s\n' "$admin_user" "$admin_login_pw" > "$admin_env" )
-  chmod 0600 "$admin_env"
-  admin_env_user="$admin_user"
-  admin_login_user="$admin_user"
+  write_admin_env "$admin_user"
   log "created the missing admin account ${admin_user} (password in ${admin_env})"
 fi
 
-# Rename the legacy `kunguru_admin` account to `kunguru` (one Fluxer account per
-# kunguru user: the admin account IS the kunguru user). Only reachable with a
-# session: the legacy name is what admin.env recorded before the rename.
+# A Fluxer instance should have exactly one full-capability admin account (the
+# app's `kunguru` user). More than one is the duplicate-admin bug: stop and let
+# a human delete one rather than guessing which to keep. Checked BEFORE any
+# rename so admin.env is never rewritten while the state is ambiguous.
+admins="$(full_admins "$session" || true)"
+if [[ -n "$admins" ]]; then
+  admin_count="$(printf '%s\n' "$admins" | grep -c . || true)"
+  if (( admin_count > 1 )); then
+    fail "multiple full-capability admin accounts exist in Fluxer: $(printf '%s' "$admins" | tr '\n' ';' | sed 's/;$//'); delete the extra account(s) so only '${admin_user}' remains and re-run"
+  fi
+fi
+
+# The recorded admin name and `kunguru` must be the same account. Rename the
+# recorded account only when `kunguru` does not already exist; if both exist,
+# stop — deleting one is a human decision.
 if [[ "$admin_login_user" != "$admin_user" ]]; then
   legacy_id="$(resolve_user_id "$admin_login_user" "$session")"
   target_id="$(resolve_user_id "$admin_user" "$session")"
@@ -380,16 +441,23 @@ if [[ "$admin_login_user" != "$admin_user" ]]; then
     fluxer_http PATCH "${api}/admin/users/${legacy_id}/username" \
       "{\"username\":\"${admin_user}\"}" "$session" >/dev/null \
       || fail "could not rename the legacy admin account ${admin_login_user} to ${admin_user}"
+    write_admin_env "$admin_user"
     log "renamed legacy admin ${admin_login_user} -> ${admin_user}"
-    ( umask 077; printf 'FLUXER_ADMIN_USERNAME=%s\nFLUXER_ADMIN_PASSWORD=%s\n' "$admin_user" "$admin_login_pw" > "$admin_env" )
-    chmod 0600 "$admin_env"
-    admin_env_user="$admin_user"
-    admin_login_user="$admin_user"
+  elif [[ -n "$legacy_id" && -n "$target_id" ]]; then
+    fail "two admin accounts exist: '${admin_login_user}' (id ${legacy_id}) and '${admin_user}' (id ${target_id}); delete one and re-run"
+  elif [[ -z "$legacy_id" && -n "$target_id" ]]; then
+    # The recorded name does not exist but `kunguru` does: record the real name.
+    recorded_name="$admin_login_user"
+    write_admin_env "$admin_user"
+    log "admin account is ${admin_user} (id ${target_id}); admin.env recorded ${recorded_name}, updated to ${admin_user}"
   else
-    # Both names exist (or neither resolved): the rename is ambiguous. Never
-    # guess — leave both accounts alone and say so.
-    log "WARNING: admin.env names '${admin_login_user}' and both '${admin_login_user}' (id ${legacy_id:-none}) and '${admin_user}' (id ${target_id:-none}) exist in Fluxer; not renaming — reconcile the admin account by hand"
+    fail "admin.env names '${admin_login_user}' but neither '${admin_login_user}' nor '${admin_user}' exists in Fluxer; cannot reconcile the admin account"
   fi
+fi
+
+# Keep admin.env's recorded name in step with the account actually in use.
+if [[ "$admin_env_user" != "$admin_user" ]]; then
+  write_admin_env "$admin_user"
 fi
 
 # The full-capability admin API key the app uses (minted once; the secret is
