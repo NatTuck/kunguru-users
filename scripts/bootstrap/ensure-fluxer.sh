@@ -58,11 +58,10 @@ admin_env="${state_dir}/admin.env"
 api_key_env="${state_dir}/api-key.env"
 # The app's default admin account (ADMIN_USERNAME in server/db.ts) is also the
 # Fluxer instance's admin account: one Fluxer account per individual kunguru
-# user, no platform-only extra account.
+# user, no platform-only extra account. Older revisions of this script created
+# the admin as `kunguru_admin`; the converge pass renames it (Fluxer usernames
+# cannot contain hyphens), keyed off whatever name admin.env recorded.
 admin_user="kunguru"
-# Older revisions of this script created the admin as `kunguru_admin`; a
-# re-run renames it (Fluxer usernames cannot contain hyphens).
-legacy_admin_user="kunguru_admin"
 # API prefix as seen through the edge (nginx -> 127.0.0.1:FLUXER_PORT -> edge).
 api="/api/v1"
 api_base_url="http://127.0.0.1:${port}${api}"
@@ -193,9 +192,12 @@ except Exception:
 # login_as USER PASSWORD: print the session token (empty on failure).
 # /auth/login is captcha-gated, but the instance has captcha off; if it is ever
 # turned back on the call fails and the caller falls back to a reset link.
+# The body is built with json.dumps so a hand-edited admin.env containing
+# quotes or backslashes cannot break the request.
 login_as() {
-  fluxer_http POST "${api}/auth/login" \
-    "{\"login\":\"$1\",\"password\":\"$2\"}" 2>/dev/null | json_field "d.get('token','')"
+  local body
+  body="$(FLUXER_LOGIN="$1" FLUXER_PW="$2" python3 -c 'import json, os; print(json.dumps({"login": os.environ["FLUXER_LOGIN"], "password": os.environ["FLUXER_PW"]}))')"
+  fluxer_http POST "${api}/auth/login" "$body" 2>/dev/null | json_field "d.get('token','')"
 }
 
 # resolve_user_id USERNAME: print the Fluxer user id (empty when absent).

@@ -41,8 +41,9 @@ export interface FluxerUser {
 }
 
 /**
- * A non-2xx response from the Fluxer admin API. `status` is the HTTP status so
- * callers can distinguish "not found" from auth/rate-limit/server failures.
+ * A non-2xx response (or a 2xx with a non-JSON body) from the Fluxer admin
+ * API. `status` is the HTTP status so callers can distinguish "not found" from
+ * auth/rate-limit/server failures.
  */
 export class FluxerApiError extends Error {
   readonly status: number;
@@ -55,8 +56,11 @@ export class FluxerApiError extends Error {
     method: string,
     path: string,
     body: string,
+    note?: string,
   ) {
-    super(`fluxer ${method} ${path} failed (${status}): ${body.slice(0, 500)}`);
+    super(
+      `fluxer ${method} ${path} ${note ?? `failed (${status})`}: ${body.slice(0, 500)}`,
+    );
     this.name = "FluxerApiError";
     this.status = status;
     this.method = method;
@@ -90,7 +94,20 @@ async function fluxerRequest<T>(
   if (!res.ok) {
     throw new FluxerApiError(res.status, method, path, text);
   }
-  return (text ? JSON.parse(text) : {}) as T;
+  if (!text) return {} as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    // A 200 with a non-JSON body (an HTML error page from the edge, say) is a
+    // Fluxer failure, not a parse bug: report the method/path like any other.
+    throw new FluxerApiError(
+      res.status,
+      method,
+      path,
+      text,
+      "returned a non-JSON body",
+    );
+  }
 }
 
 /** A Fluxer account as the admin API reports it (subset we care about). */

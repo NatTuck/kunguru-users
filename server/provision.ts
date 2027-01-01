@@ -322,10 +322,13 @@ async function runFluxerStep(
     lines.push(`fluxer account ${account.username} (${account.id}) exists`);
   }
 
-  // A Fluxer account's username is the kunguru username; if the two differ
-  // (the user was renamed before the rename reached Fluxer, or a legacy
-  // mapping points at another name), converge it with a rename.
-  if (!created && account.username !== user.username) {
+  // A mapped account's username should be the kunguru username; if the two
+  // differ (the mapping points at another name, or the user was renamed before
+  // the rename reached Fluxer), converge it with a rename. Only for an account
+  // we already had mapped: a freshly created or adopted account is looked up
+  // by the kunguru username, so renaming it could collide with an existing
+  // account (failing the whole repair) or rename someone else's account.
+  if (mapped && !created && account.username !== user.username) {
     await fluxerRenameUser(account.id, user.username);
     upsertFluxerAccount(db, user.id, account.id, user.username);
     lines.push(
