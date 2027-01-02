@@ -62,9 +62,17 @@ Rules (all safe for live users):
   mode the script does NOT call it; it reports the count and size of
   non-selected `installs/<key>/environments/<gen>` dirs (compared against
   `facts.json` `packages.venv.environment`) and logs "would run hermes pm gc".
-- **`~/.hermes/tools`** (not touched by `hermes pm gc`): directories whose name
-  is not a pinned `entry` in `~/.hermes/tools/facts.json` AND whose mtime is
-  older than `age-days` are removed. Pinned entries are never removed; a
+  `hermes pm gc` also sweeps the **`~/.hermes/tools` store**: every entry not
+  referenced by `tools/facts.json` is removed (it prints `removing <name>` per
+  entry). That is where the unpinned-version deletions normally happen — the
+  `clean_tools` rule below then finds nothing left. The script logs the
+  removed entry names and every `gc:` summary line (pm gc prints two when it
+  keeps a leased generation; logging only the last one hid the removals in
+  the first swan apply).
+- **`~/.hermes/tools`** (the age-gated safety net; normally already emptied of
+  unpinned versions by `hermes pm gc` above): directories whose name is not a
+  pinned `entry` in `~/.hermes/tools/facts.json` AND whose mtime is older than
+  `age-days` are removed. Pinned entries are never removed; a
   missing/unparsable `facts.json` — or one that parses but has no `entry`
   values — skips the rule with a warning (fail closed, so an empty pin set can
   never turn every tool directory into "unpinned").
@@ -100,7 +108,16 @@ Retention knob: `TIDY_CACHE_AGE_DAYS` (default 14).
   the XMPP plugin) and runs a hygiene pass (tmp_pack sweep + `gc --prune=now`
   when no lock is held) on hermes-agent after an update. See
   `scripts/lib/git-checkout.sh`.
-- **`hermes pm gc` has no flags / no dry-run** — handled as above.
+- **`hermes pm gc` has no flags / no dry-run** — handled as above. It also
+  removes unpinned `~/.hermes/tools` store entries, so the tools cleanup in
+  practice happens there (the age-gated `clean_tools` rule is the fallback for
+  a tenant whose pm gc did not run).
+- **duperemove flags**: `-h` is *human-readable output*; the hashfile option is
+  `--hashfile=FILE` (its parent dir must exist). The wrapper runs
+  `duperemove -r -d -q --hashfile=/var/lib/duperemove/hashfile /home` — `-q`
+  keeps the journal small (the first version passed `-h <path>`, so duperemove
+  scanned the path as an object, ignored the hashfile, and deduped in RAM with
+  ~50k verbose journal lines and a 35G memory peak).
 - **duperemove**: `ensure-tidy.sh` verifies reflink support first
   (`findmnt -T /home -no SOURCE,FSTYPE` — `/home` is not a mountpoint, so plain
   `findmnt /home` fails; then device → `xfs_info <dev> | grep reflink=1`,
@@ -151,3 +168,24 @@ duperemove present, timers enabled).
    script) and confirm the units now carry `StartLimitIntervalSec=60`,
    `StartLimitBurst=5` and `ConditionFileIsExecutable`.
 7. Verify `systemctl list-timers` and the journal lines from a tidy run.
+
+## Operator notes / failure modes
+
+- **Dirty WebUI checkout fails the converge.** `git_checkout_converge` runs
+  `git checkout -q -B <ref> FETCH_HEAD` *without* `--force`, deliberately: a
+  tenant's local edit that collides with the new tip (or an untracked file at
+  a newly-tracked path) makes the `webui` step fail with "could not check out
+  <ref> ... has local changes or untracked files that collide with the new
+  tip" until the tenant (or an operator) cleans it up. The rest of the step
+  (unit, restart) is skipped for that run; re-running the step after cleaning
+  converges normally.
+- **Bare-SHA WebUI version after tag pruning.** Converge deletes every tag
+  (tags pin old history and defeat the re-shallow gc; gmhart's WebUI had
+  1851). With no tags left, the WebUI's version string shows a bare commit
+  SHA (e.g. `b3caae7`) instead of a tag name — cosmetic, not a failure.
+- **`hermes update` unshallows hermes-agent on purpose** (`heal_shallow_history`):
+  we never re-shallow hermes-agent, only sweep its temp packs / stale `.keep`
+  files and `gc --prune=now` after an update.
+- **`duperemove` hashfile**: the weekly timer reuses `/var/lib/duperemove/hashfile`
+  (incremental hashing). It is root-owned (0700 dir) and can be large; it is
+  not a cache the tidy job prunes.

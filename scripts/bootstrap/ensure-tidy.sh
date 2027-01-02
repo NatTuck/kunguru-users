@@ -379,14 +379,68 @@ PY
       log "  pm envs: would run hermes pm gc (${n} non-selected generations, $(human "$b"))"
       TOTAL_FREED=$((TOTAL_FREED + b))
     fi
+    # `hermes pm gc` also removes unpinned ~/.hermes/tools store entries; say
+    # so in the dry-run plan too (apply does it via pm gc, not clean_tools).
+    local tools="${h}/.hermes/tools" tfacts="${h}/.hermes/tools/facts.json"
+    if [[ -f "$tfacts" ]]; then
+      local unpinned
+      unpinned="$(python3 - "$tfacts" "$tools" <<'PY' 2>/dev/null || true
+import json, os, sys
+facts, tools = sys.argv[1], sys.argv[2]
+try:
+    d = json.load(open(facts))
+except Exception:
+    sys.exit(0)
+pins = {v["entry"] for v in (d.get("packages") or {}).values() if isinstance(v, dict) and v.get("entry")}
+if not pins:
+    sys.exit(0)
+out = []
+for name in sorted(os.listdir(tools)):
+    p = os.path.join(tools, name)
+    if not os.path.isdir(p) or name in pins:
+        continue
+    sz = 0
+    for dp, _dn, fn in os.walk(p):
+        for f in fn:
+            try:
+                sz += os.path.getsize(os.path.join(dp, f))
+            except OSError:
+                pass
+    out.append((name, sz))
+if out:
+    print("%d %d %s" % (len(out), sum(s for _, s in out), ",".join(n for n, _ in out)))
+PY
+)"
+      if [[ -n "$unpinned" ]]; then
+        # (split into separate assignments: in `local a=.. b="${a#..}"` bash
+        # expands every RHS before assigning any of them)
+        local un ub unames rest
+        un="${unpinned%% *}"
+        rest="${unpinned#* }"
+        ub="${rest%% *}"
+        unames="${rest#* }"
+        log "  pm envs: hermes pm gc would also remove ${un} unpinned tool entries ($(human "$ub")): ${unames}"
+        TOTAL_FREED=$((TOTAL_FREED + ub))
+      fi
+    fi
     return 0
   fi
 
   local out
   if out="$(run_as "$u" 'hermes pm gc' 2>&1)"; then
-    local summary
-    summary="$(printf '%s\n' "$out" | grep -E '^gc:' | tail -1 || true)"
-    [[ -n "$summary" ]] && log "  pm envs: ${summary}"
+    local summary removed
+    # `hermes pm gc` also sweeps the ~/.hermes/tools store: every entry not
+    # referenced by tools/facts.json is removed (it prints "removing <name>"
+    # per entry). That means the unpinned-version deletions usually happen
+    # HERE, not in clean_tools (which then finds nothing left). Log the names
+    # and ALL `gc:` summary lines -- pm gc prints two of them when it keeps a
+    # leased generation ("gc: removed N, kept M; ..." and "gc: kept 1 leased
+    # generation(s) ..."), and keeping only the last hid the removals.
+    removed="$(printf '%s\n' "$out" | grep -E '^removing ' | sed 's/^removing //' | tr '\n' ' ' | sed 's/ $//' || true)"
+    [[ -n "$removed" ]] && log "  pm envs: hermes pm gc removed store entries: ${removed}"
+    while IFS= read -r summary; do
+      [[ -n "$summary" ]] && log "  pm envs: ${summary}"
+    done < <(printf '%s\n' "$out" | grep -E '^gc:' || true)
     return 0
   fi
   warn "  pm envs: hermes pm gc failed for ${u}: $(printf '%s\n' "$out" | tail -1)"
@@ -663,11 +717,20 @@ write_file "$dupe_bin" 0755 <<'@KUNGURU_DUPE_SCRIPT@'
 # kunguru-duperemove.sh -- run duperemove over /home with a persistent hashfile
 # and log start/end + df before/after to the journal. -d dedupes only, never
 # deletes.
+#
+# Careful with the duperemove flags: `-h` is HUMAN-READABLE output, not
+# hashfile (the first version of this script used `-h <path>`, so duperemove
+# scanned the path as an object, ignored the hashfile and deduped in RAM with
+# verbose output). The hashfile option is `--hashfile=FILE`; its parent dir
+# must exist (ensure-tidy.sh creates /var/lib/duperemove). `-q` keeps the
+# journal small (only errors + a short summary instead of one line per file).
 set -u
 log() { printf '[duperemove] %s\n' "$*"; }
 df_line() { df -h / | awk 'NR==2{print $1" "$2" used="$3" avail="$4" ("$5" "$6")"}'; }
-log "start $(date -Is) df: $(df_line)"
-duperemove -r -d -h /var/lib/duperemove/hashfile /home
+HASHFILE=/var/lib/duperemove/hashfile
+mkdir -p "$(dirname "$HASHFILE")"
+log "start $(date -Is) hashfile=$HASHFILE df: $(df_line)"
+duperemove -r -d -q --hashfile="$HASHFILE" /home
 rc=$?
 log "done  $(date -Is) rc=$rc df: $(df_line)"
 exit $rc
