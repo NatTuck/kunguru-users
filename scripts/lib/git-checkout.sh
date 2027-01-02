@@ -116,6 +116,74 @@ _git_checkout_locked() {
   return 1
 }
 
+# _git_checkout_prune_refs DIR REF: drop every ref that would keep the old
+# (pre-re-shallow) history reachable, so the following gc can actually reclaim
+# it: remote-tracking refs other than origin/<REF> (plus the origin/HEAD
+# symref), every tag (tag accumulation: gmhart's WebUI had 1851), and every
+# local branch except the one we are about to reset to <REF>. The reflogs are
+# expired by git_checkout_hygiene. Best-effort: warnings only.
+_git_checkout_prune_refs() {
+  local dir="$1" ref="$2"
+  local keep_remote="refs/remotes/origin/${ref}"
+
+  # Remote-tracking refs: only origin/<REF> may survive. (A ref with the same
+  # name as <REF> is kept — for a tag ref, the tag loop below then removes it,
+  # which is fine: the tip we need is already in FETCH_HEAD.)
+  local rref
+  while IFS= read -r rref; do
+    [[ -z "$rref" || "$rref" == "$keep_remote" ]] && continue
+    _git_checkout_run "$dir" update-ref -d "$rref" >/dev/null 2>&1 \
+      || warn "could not delete ref ${rref} in ${dir}"
+  done < <(_git_checkout_run "$dir" for-each-ref --format='%(refname)' refs/remotes 2>/dev/null || true)
+  local headref="${dir}/.git/refs/remotes/origin/HEAD"
+  if [[ -e "$headref" || -L "$headref" ]]; then
+    _git_checkout_run "$dir" symbolic-ref -d refs/remotes/origin/HEAD >/dev/null 2>&1 \
+      || rm -f "$headref" 2>/dev/null || warn "could not delete ${headref}"
+  fi
+
+  # Tags: none are needed for a pinned deploy checkout, and they pin history.
+  local tag
+  while IFS= read -r tag; do
+    [[ -z "$tag" ]] && continue
+    _git_checkout_run "$dir" tag -d "$tag" >/dev/null 2>&1 \
+      || warn "could not delete tag ${tag} in ${dir}"
+  done < <(_git_checkout_run "$dir" tag -l 2>/dev/null || true)
+
+  # Local branches: keep only <REF> (re-created below by checkout -B). A
+  # branch that is currently checked out cannot be deleted with -D, so detach
+  # HEAD first (we reset it to FETCH_HEAD right after).
+  _git_checkout_run "$dir" symbolic-ref -q HEAD >/dev/null 2>&1 &&
+    _git_checkout_run "$dir" checkout --detach -q >/dev/null 2>&1 || true
+  local bref
+  while IFS= read -r bref; do
+    [[ -z "$bref" ]] && continue
+    local bname="${bref#refs/heads/}"
+    [[ "$bname" == "$ref" ]] && continue
+    _git_checkout_run "$dir" branch -D "$bname" >/dev/null 2>&1 \
+      || warn "could not delete local branch ${bname} in ${dir}"
+  done < <(_git_checkout_run "$dir" for-each-ref --format='%(refname)' refs/heads 2>/dev/null || true)
+}
+
+# _git_checkout_drop_stale_keeps DIR: a pack-*.keep left behind by an
+# interrupted fetch or gc (e.g. gmhart's "fetch-pack ... on swan", months old)
+# pins its pack against gc forever. A keep file is only meaningful while the
+# fetch/gc that wrote it is running, so drop keep files older than 24h. (A
+# keep file never protects data from being lost, only from being repacked, so
+# removing a stale one is safe: gc still keeps everything reachable.)
+_git_checkout_drop_stale_keeps() {
+  local dir="$1"
+  local packdir="${dir}/.git/objects/pack"
+  [[ -d "$packdir" ]] || return 0
+  local keep
+  while IFS= read -r -d '' keep; do
+    if rm -f "$keep" 2>/dev/null; then
+      log "removed stale pack keep file: ${keep}"
+    else
+      warn "could not remove stale pack keep file: ${keep}"
+    fi
+  done < <(find "$packdir" -maxdepth 1 -type f -name 'pack-*.keep' -mmin +1440 -print0 2>/dev/null)
+}
+
 # git_checkout_hygiene DIR: sweep stale temp packs, then repack (pruning
 # unreachable objects). A shallow checkout also drops its reflogs so the old
 # (pre-re-shallow) history becomes collectable. Best-effort, always returns 0.
@@ -174,7 +242,7 @@ git_checkout_converge() {
 
   if [[ ! -d "${dir}/.git" ]]; then
     log "cloning ${repo} (${ref}) into ${dir}"
-    _git_checkout_run "$parent" clone --depth 1 --single-branch \
+    _git_checkout_run "$parent" clone --depth 1 --single-branch --no-tags \
       --branch "$ref" "$repo" "$dir" || {
       warn "git clone failed: ${repo} (${ref}) -> ${dir}"
       return 1
@@ -190,14 +258,22 @@ git_checkout_converge() {
         return 1
       }
     fi
-    # Fetch the branch tip at depth 1 and hard-reset: shallow clones cannot
-    # fast-forward when history is rewritten, and a depth-1 fetch into a
-    # full-history checkout re-shallows it (the gc below drops the old history).
-    _git_checkout_run "$dir" fetch --depth 1 origin "$ref" || {
+    # Fetch only <ref> at depth 1 and never fetch tags: a deploy checkout needs
+    # no other branch, and every extra ref (tags included) would keep the old
+    # history reachable so the gc below could not reclaim it. Fetching at depth
+    # 1 into a full-history checkout re-shallows it.
+    _git_checkout_run "$dir" remote set-branches origin "$ref" >/dev/null 2>&1 || true
+    _git_checkout_run "$dir" fetch --depth 1 --no-tags origin "$ref" || {
       warn "git fetch --depth 1 failed for ${dir} (${ref})"
       return 1
     }
-    _git_checkout_run "$dir" reset --hard FETCH_HEAD >/dev/null || {
+    # Drop every other ref that would pin the old history (tags, other
+    # remote-tracking refs, stale local branches), then put HEAD on the branch
+    # named <ref> at the fetched tip and reset the worktree.
+    _git_checkout_prune_refs "$dir" "$ref"
+    _git_checkout_drop_stale_keeps "$dir"
+    _git_checkout_run "$dir" checkout -q -f -B "$ref" FETCH_HEAD >/dev/null 2>&1 \
+      || _git_checkout_run "$dir" reset --hard FETCH_HEAD >/dev/null || {
       warn "git reset --hard failed for ${dir}"
       return 1
     }
@@ -215,16 +291,30 @@ git_checkout_converge() {
 }
 
 # git_checkout_trigger_tidy: run the host's cleanup + dedupe units (best-effort).
+# Starts each unit separately so a host that has only one of them (e.g. the
+# dedupe unit was not installed) still gets the cleanup; `systemctl start
+# --no-block` on an already-active oneshot is a no-op, so a re-trigger during a
+# running tidy is harmless.
 git_checkout_trigger_tidy() {
-  if ! command -v systemctl >/dev/null 2>&1 ||
-     [[ ! -f /etc/systemd/system/kunguru-tidy.service ]]; then
-    warn "tidy units not installed on this host (run bootstrap --only tidy); skipping post-update cleanup"
+  if ! command -v systemctl >/dev/null 2>&1; then
+    warn "systemd not available on this host; skipping post-update cleanup"
     return 0
   fi
-  if systemctl start --no-block kunguru-tidy.service duperemove-home.service; then
-    log "triggered post-update cleanup (kunguru-tidy.service + duperemove-home.service)"
-  else
-    warn "could not trigger kunguru-tidy.service / duperemove-home.service; continuing"
+  local started=0 unit
+  for unit in kunguru-tidy.service duperemove-home.service; do
+    if [[ ! -f "/etc/systemd/system/${unit}" ]]; then
+      log "tidy unit not installed on this host: ${unit} (run bootstrap --only tidy)"
+      continue
+    fi
+    if systemctl start --no-block "$unit"; then
+      log "triggered ${unit}"
+      started=1
+    else
+      warn "could not start ${unit}; continuing"
+    fi
+  done
+  if [[ "$started" == "0" ]]; then
+    warn "no tidy/dedupe unit installed on this host (run bootstrap --only tidy); skipping post-update cleanup"
   fi
   return 0
 }

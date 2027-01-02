@@ -176,13 +176,25 @@ done
 # dependency environment is missing. Re-run the installer whenever the launcher
 # is absent OR does not run, so a repair converges instead of failing a stale
 # path check forever.
-# source_changed: the hermes source tree (agent, WebUI, or XMPP plugin) moved;
-# the end of this script then triggers the host tidy + dedupe units.
+# source_changed: the hermes source tree (agent, WebUI, or XMPP plugin) moved.
+# The EXIT trap below then triggers the host tidy + dedupe units exactly once,
+# even when the script exits early after the change (e.g. the plugin dependency
+# check below). It only fires when something actually changed.
 source_changed=0
+tidy_triggered=0
+trigger_tidy_once() {
+  if [[ "$tidy_triggered" == "1" ]]; then
+    return 0
+  fi
+  tidy_triggered=1
+  git_checkout_trigger_tidy || true
+}
+trap 'if [[ "${source_changed:-0}" == "1" ]]; then trigger_tidy_once; fi' EXIT
+did_install=0
 if [[ ! -x "${hermes_bin}" ]] || ! hermes_usable; then
   echo "[changed] installing/repairing hermes-agent for ${USERNAME} (first run takes a while)"
   run_as_user "cd '${home}' && curl -fsSL '${installer_url}' | bash" || true
-  source_changed=1
+  did_install=1
 fi
 if [[ ! -x "${hermes_bin}" ]]; then
   echo "error: hermes launcher missing at ${hermes_bin} after install" >&2
@@ -193,6 +205,9 @@ if ! hermes_usable; then
   echo "       see ${home}/.hermes/logs/install.log" >&2
   exit 1
 fi
+# The install/repair converged only once the launcher runs; mark the source as
+# changed for the tidy trigger now.
+[[ "$did_install" == "1" ]] && source_changed=1
 
 # --- optional: bring hermes-agent to the latest upstream ---
 # Heavy (git pull + dependency reinstall + service restart), so only when asked:
@@ -200,7 +215,6 @@ fi
 did_update=0
 if [[ "${HERMES_UPDATE:-0}" == "1" || "$action" == "update" ]]; then
   did_update=1
-  source_changed=1
   # Record the channel BEFORE updating: an unrecorded official checkout is
   # forward-only, so `hermes update --yes` would NOT move a newer checkout back
   # to the stable release. `--set-channel` is metadata-only and idempotent.
@@ -208,7 +222,11 @@ if [[ "${HERMES_UPDATE:-0}" == "1" || "$action" == "update" ]]; then
   run_as_user 'hermes update --set-channel stable' \
     || echo "warning: could not record stable channel; continuing" >&2
   echo "[changed] updating hermes-agent for ${USERNAME}"
-  run_as_user 'hermes update --yes' || echo "warning: 'hermes update' failed; continuing" >&2
+  if run_as_user 'hermes update --yes'; then
+    source_changed=1
+  else
+    echo "warning: 'hermes update' failed; continuing" >&2
+  fi
   # hermes-agent is a partial clone that upstream deliberately keeps unshallowed
   # (heal_shallow_history), so we do NOT converge it here; `hermes update` runs
   # its own pack tidy, and we only sweep leftover temp packs / repack it.
@@ -226,6 +244,7 @@ if [[ "${HERMES_UPDATE:-0}" == "1" || "$action" == "update" ]]; then
   if [[ -d "${webui_dir}/.git" ]]; then
     echo "[changed] updating hermes-webui for ${USERNAME}"
     if git_checkout_converge "${webui_dir}" "${webui_repo}" "${webui_ref}"; then
+      [[ "${GIT_CHECKOUT_CHANGED:-0}" == "1" ]] && source_changed=1
       webui_py="$(hermes_python || true)"
       webui_uv="$(hermes_uv || true)"
       if [[ -n "$webui_py" && -n "$webui_uv" ]]; then
@@ -1052,13 +1071,10 @@ printf 'HERMES_CHANNEL=%s\n' "${agent_channel:-unknown}"
 printf 'HERMES_VENV_KIND=%s\n' "${venv_kind}"
 printf 'HERMES_MODEL_ACTUAL=%s\n' "${actual_model}"
 
-# The hermes source tree (agent, WebUI, or XMPP plugin) just changed: clean
-# caches and stale installs, then dedupe /home now, not at the next timer run.
-# Done last so the update is fully applied before the tidy job inspects the
-# tenant's tree. Best-effort: warns and continues when the bootstrap `tidy`
-# step is not set up.
-if [[ "$source_changed" == "1" ]]; then
-  git_checkout_trigger_tidy || true
-fi
+# The hermes source tree (agent, WebUI, or XMPP plugin) changed: the EXIT trap
+# installed near the top triggers the host tidy + dedupe units exactly once,
+# whether we leave here normally or through an earlier fatal exit. The trigger
+# is best-effort: it warns and continues when the bootstrap `tidy` step is not
+# set up.
 
 echo "[ok] ensure-hermes complete for ${USERNAME}"

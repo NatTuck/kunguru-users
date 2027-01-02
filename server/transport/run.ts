@@ -136,18 +136,22 @@ export function runRemote(opts: RunRemoteOptions): Promise<RunRemoteResult> {
  * The stdin payload for a remote script run: exported env assignments, then
  * the optional prelude library (e.g. scripts/lib/git-checkout.sh), then the
  * script itself — in that order, so the script can call the library's
- * functions and read its env.
+ * functions and read its env. Every part is terminated with a newline, so a
+ * prelude that does not end with one can never merge into the script's first
+ * line.
  */
 export function buildRemotePayload(opts: {
   env?: Record<string, string>;
   prelude?: string;
   script: string;
 }): string {
-  const input: string[] = [];
+  const parts: string[] = [];
   for (const [k, v] of Object.entries(opts.env ?? {})) {
-    input.push(`export ${k}=${shq(v)}`);
+    parts.push(`export ${k}=${shq(v)}\n`);
   }
-  if (opts.prelude) input.push(opts.prelude);
-  input.push(opts.script);
-  return input.join("\n");
+  if (opts.prelude) {
+    parts.push(opts.prelude.endsWith("\n") ? opts.prelude : `${opts.prelude}\n`);
+  }
+  parts.push(opts.script);
+  return parts.join("");
 }

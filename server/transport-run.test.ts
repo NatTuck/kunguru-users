@@ -33,3 +33,27 @@ test("buildRemotePayload single-quotes env values with embedded quotes", () => {
   });
   assert.ok(payload.startsWith("export X='it'\\''s'"));
 });
+
+test("buildRemotePayload keeps a newline separator after a prelude without a trailing newline", () => {
+  const payload = buildRemotePayload({
+    prelude: "foo() { :; }",
+    script: "foo\n",
+  });
+  assert.equal(payload, "foo() { :; }\nfoo\n");
+});
+
+test("buildRemotePayload does not add a second newline after a prelude that has one", () => {
+  const payload = buildRemotePayload({
+    prelude: "foo() { :; }\n",
+    script: "foo\n",
+  });
+  assert.equal(payload, "foo() { :; }\nfoo\n");
+});
+
+test("buildRemotePayload separates env lines from the script", () => {
+  const payload = buildRemotePayload({
+    env: { A: "1", B: "2" },
+    script: "echo hi\n",
+  });
+  assert.equal(payload, "export A='1'\nexport B='2'\necho hi\n");
+});

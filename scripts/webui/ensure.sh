@@ -139,6 +139,17 @@ fi
 # Failures are fatal: a stale checkout that silently stays put is how a new
 # agent got paired with an old WebUI.
 repo_changed=0
+# A source change triggers the host tidy + dedupe units exactly once via the
+# EXIT trap below, even if this script exits early after the change.
+tidy_triggered=0
+trigger_tidy_once() {
+  if [[ "$tidy_triggered" == "1" ]]; then
+    return 0
+  fi
+  tidy_triggered=1
+  git_checkout_trigger_tidy || true
+}
+trap 'if [[ "${repo_changed:-0}" == "1" ]]; then trigger_tidy_once; fi' EXIT
 before_commit="$(run_as_user "git -C '${repo_dir}' rev-parse HEAD" 2>/dev/null || true)"
 before_req="$(sha256sum "${repo_dir}/requirements.txt" 2>/dev/null | cut -d' ' -f1 || true)"
 if [[ ! -d "${repo_dir}/.git" ]]; then
@@ -231,11 +242,8 @@ else
   echo "warning: hermes webui for ${USERNAME} not active; check 'journalctl --user -u hermes-webui'" >&2
 fi
 
-# The source tree changed: clean the tenant's caches/stale installs and dedupe
-# /home now rather than waiting for the next timer run. Done last so the WebUI
-# is restarted before the tidy job inspects the tenant's tree. Best-effort.
-if (( repo_changed )); then
-  git_checkout_trigger_tidy || true
-fi
+# The source tree changed: the EXIT trap installed above triggers the host
+# tidy + dedupe units exactly once, after the WebUI has been restarted, so the
+# tidy job inspects the tenant's tree in its final state. Best-effort.
 
 echo "[ok] ensure-webui complete for ${USERNAME}"
