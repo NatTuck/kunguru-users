@@ -122,6 +122,10 @@ _git_checkout_locked() {
 # symref), every tag (tag accumulation: gmhart's WebUI had 1851), and every
 # local branch except the one we are about to reset to <REF>. The reflogs are
 # expired by git_checkout_hygiene. Best-effort: warnings only.
+#
+# Deleting a tenant-created branch/tag is destructive, so every one is logged
+# (the converge output is the job log). Cosmetic consequence: with no tags left
+# the WebUI's version string shows a bare commit SHA instead of a tag name.
 _git_checkout_prune_refs() {
   local dir="$1" ref="$2"
   local keep_remote="refs/remotes/origin/${ref}"
@@ -132,8 +136,11 @@ _git_checkout_prune_refs() {
   local rref
   while IFS= read -r rref; do
     [[ -z "$rref" || "$rref" == "$keep_remote" ]] && continue
-    _git_checkout_run "$dir" update-ref -d "$rref" >/dev/null 2>&1 \
-      || warn "could not delete ref ${rref} in ${dir}"
+    if _git_checkout_run "$dir" update-ref -d "$rref" >/dev/null 2>&1; then
+      log "deleted remote-tracking ref ${rref} in ${dir}"
+    else
+      warn "could not delete ref ${rref} in ${dir}"
+    fi
   done < <(_git_checkout_run "$dir" for-each-ref --format='%(refname)' refs/remotes 2>/dev/null || true)
   local headref="${dir}/.git/refs/remotes/origin/HEAD"
   if [[ -e "$headref" || -L "$headref" ]]; then
@@ -145,22 +152,31 @@ _git_checkout_prune_refs() {
   local tag
   while IFS= read -r tag; do
     [[ -z "$tag" ]] && continue
-    _git_checkout_run "$dir" tag -d "$tag" >/dev/null 2>&1 \
-      || warn "could not delete tag ${tag} in ${dir}"
+    if _git_checkout_run "$dir" tag -d "$tag" >/dev/null 2>&1; then
+      log "deleted tag ${tag} in ${dir}"
+    else
+      warn "could not delete tag ${tag} in ${dir}"
+    fi
   done < <(_git_checkout_run "$dir" tag -l 2>/dev/null || true)
 
-  # Local branches: keep only <REF> (re-created below by checkout -B). A
-  # branch that is currently checked out cannot be deleted with -D, so detach
-  # HEAD first (we reset it to FETCH_HEAD right after).
-  _git_checkout_run "$dir" symbolic-ref -q HEAD >/dev/null 2>&1 &&
+  # Local branches: keep only <REF>. A branch that is currently checked out
+  # cannot be deleted with -D, so detach HEAD first — unless HEAD is already on
+  # <REF> (the normal case: converge checks out <REF> before pruning).
+  local cur_branch
+  cur_branch="$(_git_checkout_run "$dir" symbolic-ref -q --short HEAD 2>/dev/null || true)"
+  if [[ -n "$cur_branch" && "$cur_branch" != "$ref" ]]; then
     _git_checkout_run "$dir" checkout --detach -q >/dev/null 2>&1 || true
+  fi
   local bref
   while IFS= read -r bref; do
     [[ -z "$bref" ]] && continue
     local bname="${bref#refs/heads/}"
     [[ "$bname" == "$ref" ]] && continue
-    _git_checkout_run "$dir" branch -D "$bname" >/dev/null 2>&1 \
-      || warn "could not delete local branch ${bname} in ${dir}"
+    if _git_checkout_run "$dir" branch -D "$bname" >/dev/null 2>&1; then
+      log "deleted local branch ${bname} in ${dir}"
+    else
+      warn "could not delete local branch ${bname} in ${dir}"
+    fi
   done < <(_git_checkout_run "$dir" for-each-ref --format='%(refname)' refs/heads 2>/dev/null || true)
 }
 
@@ -204,6 +220,11 @@ git_checkout_hygiene() {
       fi
     done < <(find "$packdir" -maxdepth 1 -type f -name 'tmp_pack_*' -mmin +1440 -print0 2>/dev/null)
   fi
+
+  # Stale pack .keep files pin their packs against gc. Swept here (not only in
+  # converge) so checkouts that are only hygiene-converged — hermes-agent is
+  # deliberately never re-shallowed — also get them dropped (9 on swan, 442 MiB).
+  _git_checkout_drop_stale_keeps "$dir"
 
   if _git_checkout_locked "$dir"; then
     log "skipping git gc for ${dir}: a git or hermes update lock is held"
@@ -267,16 +288,19 @@ git_checkout_converge() {
       warn "git fetch --depth 1 failed for ${dir} (${ref})"
       return 1
     }
-    # Drop every other ref that would pin the old history (tags, other
-    # remote-tracking refs, stale local branches), then put HEAD on the branch
-    # named <ref> at the fetched tip and reset the worktree.
-    _git_checkout_prune_refs "$dir" "$ref"
-    _git_checkout_drop_stale_keeps "$dir"
-    _git_checkout_run "$dir" checkout -q -f -B "$ref" FETCH_HEAD >/dev/null 2>&1 \
-      || _git_checkout_run "$dir" reset --hard FETCH_HEAD >/dev/null || {
-      warn "git reset --hard failed for ${dir}"
+    # Put HEAD on the branch named <ref> at the fetched tip first, so a dirty
+    # worktree fails before anything is deleted. Deliberately no --force: a
+    # local edit that collides with the new tip (or an untracked file at a
+    # newly-tracked path) must fail loudly rather than silently discard tenant
+    # state. `checkout -B` moves an existing same-named branch to FETCH_HEAD
+    # without --force.
+    if ! _git_checkout_run "$dir" checkout -q -B "$ref" FETCH_HEAD >/dev/null 2>&1; then
+      warn "could not check out ${ref} (${dir} has local changes or untracked files that collide with the new tip); resolve them and re-run"
       return 1
-    }
+    fi
+    # Then drop every other ref that would pin the old history (tags, other
+    # remote-tracking refs, stale local branches) so the gc can reclaim it.
+    _git_checkout_prune_refs "$dir" "$ref"
     after="$(_git_checkout_run "$dir" rev-parse HEAD 2>/dev/null || true)"
     if [[ "$before" != "$after" ]]; then
       GIT_CHECKOUT_CHANGED=1
