@@ -380,11 +380,15 @@ PY
       TOTAL_FREED=$((TOTAL_FREED + b))
     fi
     # `hermes pm gc` also removes unpinned ~/.hermes/tools store entries; say
-    # so in the dry-run plan too (apply does it via pm gc, not clean_tools).
-    local tools="${h}/.hermes/tools" tfacts="${h}/.hermes/tools/facts.json"
+    # so in the dry-run plan too. Count only here: clean_tools (the next rule)
+    # lists each unpinned entry by name and adds its bytes to TOTAL_FREED, so
+    # every directory is listed and counted exactly once. (In apply, pm gc
+    # removes them first and clean_tools then finds nothing left -- same
+    # bytes, same total.)
+    local tfacts="${h}/.hermes/tools/facts.json"
     if [[ -f "$tfacts" ]]; then
       local unpinned
-      unpinned="$(python3 - "$tfacts" "$tools" <<'PY' 2>/dev/null || true
+      unpinned="$(python3 - "$tfacts" "${h}/.hermes/tools" <<'PY' 2>/dev/null || true
 import json, os, sys
 facts, tools = sys.argv[1], sys.argv[2]
 try:
@@ -394,34 +398,13 @@ except Exception:
 pins = {v["entry"] for v in (d.get("packages") or {}).values() if isinstance(v, dict) and v.get("entry")}
 if not pins:
     sys.exit(0)
-out = []
-for name in sorted(os.listdir(tools)):
-    p = os.path.join(tools, name)
-    if not os.path.isdir(p) or name in pins:
-        continue
-    sz = 0
-    for dp, _dn, fn in os.walk(p):
-        for f in fn:
-            try:
-                sz += os.path.getsize(os.path.join(dp, f))
-            except OSError:
-                pass
-    out.append((name, sz))
-if out:
-    print("%d %d %s" % (len(out), sum(s for _, s in out), ",".join(n for n, _ in out)))
+n = sum(1 for name in os.listdir(tools)
+        if os.path.isdir(os.path.join(tools, name)) and name not in pins)
+if n:
+    print(n)
 PY
 )"
-      if [[ -n "$unpinned" ]]; then
-        # (split into separate assignments: in `local a=.. b="${a#..}"` bash
-        # expands every RHS before assigning any of them)
-        local un ub unames rest
-        un="${unpinned%% *}"
-        rest="${unpinned#* }"
-        ub="${rest%% *}"
-        unames="${rest#* }"
-        log "  pm envs: hermes pm gc would also remove ${un} unpinned tool entries ($(human "$ub")): ${unames}"
-        TOTAL_FREED=$((TOTAL_FREED + ub))
-      fi
+      [[ -n "$unpinned" ]] && log "  pm envs: hermes pm gc would also remove ${unpinned} unpinned tool entries (listed below)"
     fi
     return 0
   fi
