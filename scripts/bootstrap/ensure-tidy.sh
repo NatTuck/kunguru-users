@@ -32,6 +32,13 @@ tidy_schedule="${TIDY_SCHEDULE:-*-*-* 03:30:00}"
 dedupe_schedule="${DEDUPE_SCHEDULE:-Sun *-*-* 03:00:00}"
 tidy_apply="${TIDY_APPLY:-0}"
 
+# TIDY_CACHE_AGE_DAYS is interpolated into the unit's ExecStart; reject junk
+# here instead of writing a broken unit.
+[[ "$age_days" =~ ^[0-9]+$ ]] || fail "TIDY_CACHE_AGE_DAYS must be a non-negative integer, got '${age_days}'"
+[[ "$tidy_apply" == "0" || "$tidy_apply" == "1" ]] || fail "TIDY_APPLY must be 0 or 1, got '${tidy_apply}'"
+[[ -n "$tidy_schedule" ]] || fail "TIDY_SCHEDULE must not be empty"
+[[ -n "$dedupe_schedule" ]] || fail "DEDUPE_SCHEDULE must not be empty"
+
 tidy_bin="/usr/local/sbin/kunguru-tidy.sh"
 dupe_bin="/usr/local/sbin/kunguru-duperemove.sh"
 unit_dir="/etc/systemd/system"
@@ -41,10 +48,13 @@ hash_dir="/var/lib/duperemove"
 # Resolve the filesystem that actually holds /home. /home is usually not a
 # mountpoint itself, so `findmnt /home` fails -- use -T (target path lookup).
 # xfs_info and tune2fs take the DEVICE (`xfs_info /home` fails: "Is a directory").
-read -r data_dev data_fstype < <(findmnt -T /home -no SOURCE,FSTYPE 2>/dev/null || true)
+# `|| true` matters: `read` returns 1 on empty input, which would abort under
+# set -e before the fallback below gets a chance to run.
+data_dev=""; data_fstype=""
+read -r data_dev data_fstype < <(findmnt -T /home -no SOURCE,FSTYPE 2>/dev/null || true) || true
 if [[ -z "${data_dev:-}" || -z "${data_fstype:-}" ]]; then
   data_fstype="$(stat -f -c '%T' /home 2>/dev/null || true)"
-  data_dev="$(df --output=source /home 2>/dev/null | tail -1 | tr -d ' ')"
+  data_dev="$(df --output=source /home 2>/dev/null | tail -1 | tr -d ' ' || true)"
 fi
 if [[ -z "${data_dev:-}" || -z "${data_fstype:-}" ]]; then
   fail "could not resolve the filesystem holding /home (findmnt -T /home / stat -f / df)"
@@ -160,6 +170,39 @@ human() {
   numfmt --to=iec --suffix=B "${1:-0}" 2>/dev/null || printf '%sB' "${1:-0}"
 }
 
+# tool_bin USER PKG REL: path to a PINNED tool entry from tools/facts.json
+# (e.g. `tool_bin nat node bin` -> <tools>/node-26.12.1-linux-x64/bin). Falls
+# back to the newest-mtime matching directory only when the facts file has no
+# entry. (A lexicographic `ls | tail -1` picks the wrong one: node-26.7.0 sorts
+# after node-26.12.1.)
+tool_bin() {
+  local u="$1" pkg="$2" rel="${3:-}"
+  local h tools entry cand
+  h="$(getent passwd "$u" | cut -d: -f6)"
+  tools="${h}/.hermes/tools"
+  entry="$(python3 - "${tools}/facts.json" "$pkg" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+info = (d.get("packages") or {}).get(sys.argv[2])
+if isinstance(info, dict) and info.get("entry"):
+    print(info["entry"])
+PY
+)"
+  if [[ -n "$entry" && -e "${tools}/${entry}${rel:+/$rel}" ]]; then
+    printf '%s' "${tools}/${entry}${rel:+/$rel}"
+    return 0
+  fi
+  cand="$(ls -dt "${tools}/${pkg}"-* 2>/dev/null | head -1)"
+  if [[ -n "$cand" && -e "${cand}${rel:+/$rel}" ]]; then
+    printf '%s' "${cand}${rel:+/$rel}"
+    return 0
+  fi
+  return 1
+}
+
 # run_as USER CMD: run CMD as USER with a clean tenant-like environment
 # (includes the pinned node bin so pnpm works).
 run_as() {
@@ -167,7 +210,7 @@ run_as() {
   local h uid nbin
   h="$(getent passwd "$u" | cut -d: -f6)"
   uid="$(id -u "$u")"
-  nbin="$(ls -d "${h}"/.hermes/tools/node-*/bin 2>/dev/null | tail -1)"
+  nbin="$(tool_bin "$u" node bin 2>/dev/null || true)"
   runuser -u "$u" -- env -i \
     HOME="$h" USER="$u" LOGNAME="$u" SHELL=/bin/bash \
     XDG_RUNTIME_DIR="/run/user/${uid}" \
@@ -211,17 +254,20 @@ sys.exit(1)
 PY
 }
 
-# user_has_cmdline USER NEEDLE: true when a process of USER has NEEDLE in its
-# command line (used to avoid cleaning an npm/pnpm cache that is in use).
-user_has_cmdline() {
-  local u="$1" needle="$2"
-  python3 - "$u" "$needle" <<'PY' 2>/dev/null
+# user_has_argv USER NEEDLE...: true when a process of USER has some argv
+# element (NUL-split /proc/<pid>/cmdline, so elements never contain a space)
+# containing each NEEDLE. Used to avoid cleaning an npm/pnpm cache in use.
+user_has_argv() {
+  local u="$1"; shift
+  python3 - "$u" "$@" <<'PY' 2>/dev/null
 import os, pwd, sys
 try:
     uid = pwd.getpwnam(sys.argv[1]).pw_uid
 except KeyError:
     sys.exit(1)
-needle = sys.argv[2].encode()
+needles = [n.encode() for n in sys.argv[2:]]
+if not needles:
+    sys.exit(1)
 for pid in os.listdir('/proc'):
     if not pid.isdigit():
         continue
@@ -231,7 +277,8 @@ for pid in os.listdir('/proc'):
         raw = open('/proc/' + pid + '/cmdline', 'rb').read()
     except OSError:
         continue
-    if needle in raw and pid != str(os.getpid()):
+    argv = [a for a in raw.split(b'\0') if a]
+    if all(any(n in a for a in argv) for n in needles):
         sys.exit(0)
 sys.exit(1)
 PY
@@ -264,7 +311,11 @@ busy_reason() {
     fi
   done
 
-  if [[ -e "${h}/.hermes/hermes-agent/.git/hermes-update-pull" ]]; then
+  # An interrupted-update marker older than 2h is stale (the git helper
+  # age-gates update markers at 120 min too); a live update is caught by the
+  # lock probes above.
+  p="${h}/.hermes/hermes-agent/.git/hermes-update-pull"
+  if [[ -e "$p" && -n "$(find "$p" -maxdepth 0 -mmin -120 2>/dev/null)" ]]; then
     echo "interrupted-update marker present (hermes-update-pull)"
     return 0
   fi
@@ -370,6 +421,12 @@ PY
     warn "  tools: could not parse ${facts}; skipping tools cleanup"
     return 0
   fi
+  if [[ -z "$pinned" ]]; then
+    # Fail closed: a facts.json with no `entry` values must never turn every
+    # tool directory (including the pinned node/python/uv) into "unpinned".
+    warn "  tools: no pinned entries in ${facts}; skipping tools cleanup"
+    return 0
+  fi
 
   local d name age_cutoff_size=0
   for d in "${tools}"/*; do
@@ -397,11 +454,9 @@ PY
 # uv caches: prune unreferenced entries only.
 clean_uv() {
   local u="$1" h="$2" c uvbin
-  uvbin=""
-  local cand
-  for cand in "${h}"/.hermes/tools/uv-*/uv "${h}/.hermes/bin/uv"; do
-    [[ -x "$cand" ]] && { uvbin="$cand"; break; }
-  done
+  uvbin="$(tool_bin "$u" uv uv 2>/dev/null || true)"
+  [[ -n "$uvbin" && -x "$uvbin" ]] || uvbin=""
+  [[ -n "$uvbin" ]] || { [[ -x "${h}/.hermes/bin/uv" ]] && uvbin="${h}/.hermes/bin/uv"; }
   for c in "${h}/.hermes/cache/uv" "${h}/.cache/uv"; do
     [[ -d "$c" ]] || continue
     if (( DRY_RUN )); then
@@ -430,17 +485,16 @@ clean_uv() {
 # npm cache + pnpm store prune.
 clean_node_caches() {
   local u="$1" h="$2" npmbin pnpmbin
-  npmbin=""; pnpmbin=""
-  local cand
-  for cand in "${h}"/.hermes/tools/npm-*/bin/npm; do
-    [[ -x "$cand" ]] && npmbin="$cand"
-  done
-  for cand in "${h}"/.hermes/tools/pnpm-*/pnpm "${h}"/.hermes/tools/pnpm-*/bin/pnpm; do
-    [[ -x "$cand" ]] && { pnpmbin="$cand"; break; }
-  done
+  npmbin="$(tool_bin "$u" npm bin/npm 2>/dev/null || true)"
+  pnpmbin="$(tool_bin "$u" pnpm pnpm 2>/dev/null || true)"
+  if [[ -z "$pnpmbin" || ! -x "$pnpmbin" ]]; then
+    pnpmbin="$(tool_bin "$u" pnpm bin/pnpm 2>/dev/null || true)"
+  fi
+  [[ -n "$npmbin" && -x "$npmbin" ]] || npmbin=""
+  [[ -n "$pnpmbin" && -x "$pnpmbin" ]] || pnpmbin=""
 
   if [[ -d "${h}/.npm/_cacache" ]]; then
-    if user_has_cmdline "$u" '/npm' && user_has_cmdline "$u" ' install'; then
+    if user_has_argv "$u" npm install || user_has_argv "$u" npm ci || user_has_argv "$u" npm exec; then
       log "  npm cache: npm running for ${u}; skipping"
     elif (( DRY_RUN )); then
       local sz; sz="$(bytes "${h}/.npm/_cacache")"

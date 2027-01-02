@@ -57,6 +57,12 @@ fi
 source "$CONF"
 
 need() { [[ -n "${!1:-}" ]] || { echo "group.conf: missing $1" >&2; exit 1; }; }
+# Small local logger/abort helpers for the orchestrator itself. (lib/common.sh
+# is prepended only to the remote ensure scripts via run_remote, so
+# bootstrap.sh cannot rely on its log/warn/fail.)
+log()  { printf '[bootstrap] %s\n' "$*"; }
+warn() { printf '[bootstrap][warn] %s\n' "$*" >&2; }
+fail() { printf '[bootstrap][error] %s\n' "$*" >&2; exit 1; }
 need BOOTSTRAP_SSH_USER
 need PUBLIC_IP
 need PUBLIC_FQDN
@@ -310,20 +316,22 @@ apply_step_olla() {
 }
 
 # apply_step_tidy: disk hygiene on every user host: duperemove, the
-# kunguru-tidy cleanup script, and the tidy/dedupe systemd timers. Runs on
-# role=peer hosts; on a single-host inventory (all roles on one machine) the
-# hub holds the tenants too, so it runs there.
+# kunguru-tidy cleanup script, and the tidy/dedupe systemd timers. Runs on every
+# non-hub host (role=peer or role=lanpeer -- Hermes instances live on the user
+# servers, not the gateway); on a single-host inventory (all roles on one
+# machine) the hub holds the tenants too, so it runs there.
 # TIDY_APPLY=1 in group.conf runs the cleanup for real during the step (default
 # dry-run so the operator can inspect the plan first).
 apply_step_tidy() {
   local targets=() h
   for h in "${!HOST_ROLES[@]}"; do
-    [[ "${HOST_ROLES[$h]}" == "peer" ]] && targets+=("$h")
+    [[ "${HOST_ROLES[$h]}" == "hub" ]] && continue
+    targets+=("$h")
   done
   if ((${#HOST_ROLES[@]} == 1)); then
     targets=("$HUB")
   fi
-  ((${#targets[@]})) || { log "no user hosts (role=peer)"; return 0; }
+  ((${#targets[@]})) || { log "tidy: no user hosts (non-hub) in the inventory; nothing to do"; return 0; }
 
   for h in "${targets[@]}"; do
     step "tidy (user host ${h})"

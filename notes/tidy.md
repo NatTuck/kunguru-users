@@ -54,6 +54,9 @@ Rules (all safe for live users):
   gateway's argv mentions "hermes update").
   Note: `hermes-update.lock` and `.hermes-update-paused-gateways.lock` are
   persistent kernel-lock files that always exist — only a *held* flock counts.
+  The interrupted-update marker `.git/hermes-update-pull` is only treated as
+  busy while younger than 120 minutes (same age gate as the git helper); a
+  live update is caught by the lock probes.
 - **Stale PM dependency generations** → `hermes pm gc` as the tenant with
   `HERMES_HOME=~/.hermes`. Hermes' own GC has no dry-run flag, so in dry-run
   mode the script does NOT call it; it reports the count and size of
@@ -62,11 +65,17 @@ Rules (all safe for live users):
 - **`~/.hermes/tools`** (not touched by `hermes pm gc`): directories whose name
   is not a pinned `entry` in `~/.hermes/tools/facts.json` AND whose mtime is
   older than `age-days` are removed. Pinned entries are never removed; a
-  missing/unparsable `facts.json` skips the rule with a warning.
+  missing/unparsable `facts.json` — or one that parses but has no `entry`
+  values — skips the rule with a warning (fail closed, so an empty pin set can
+  never turn every tool directory into "unpinned").
 - **uv caches**: `uv cache prune --cache-dir <dir>` (unreferenced entries only)
-  for `~/.hermes/cache/uv` and `~/.cache/uv`.
+  for `~/.hermes/cache/uv` and `~/.cache/uv`. The uv/npm/pnpm/node binaries are
+  resolved from the pinned `entry` in `tools/facts.json` (fallback: newest
+  mtime) — never a lexicographic `ls | tail -1`, which picks `node-26.7.0` over
+  `node-26.12.1`.
 - **npm**: `npm cache clean --force` on `~/.npm/_cacache` only when no npm
-  process is running for that user; **pnpm**: `pnpm store prune`.
+  process is running for that user (matched on NUL-split argv elements:
+  `npm install` / `npm ci` / `npm exec`); **pnpm**: `pnpm store prune`.
 - **mise / huggingface / electron / node-gyp**: only top-level entries older
   than `age-days`.
 - **ms-playwright browsers**: keep the newest revision of each family
@@ -103,8 +112,9 @@ Retention knob: `TIDY_CACHE_AGE_DAYS` (default 14).
 ## Bootstrap step
 
 `scripts/bootstrap/bootstrap.sh --apply --only tidy` runs
-`ensure-tidy.sh` on every `role=peer` host (on a single-host inventory, on the
-hub, since it holds the tenants too). It:
+`ensure-tidy.sh` on every non-hub host (`role=peer` or `role=lanpeer` —
+Hermes instances live on the user servers, not the gateway; on a single-host
+inventory the hub holds the tenants too, so it runs there). It:
 
 1. checks reflink support (fails loudly if unsupported);
 2. `apt_ensure duperemove`;
@@ -116,8 +126,10 @@ hub, since it holds the tenants too). It:
 
 Knobs in `group.conf` (see `group.conf.example`): `TIDY_CACHE_AGE_DAYS` (14),
 `TIDY_SCHEDULE` (`*-*-* 03:30:00`), `DEDUPE_SCHEDULE` (`Sun *-*-* 03:00:00`),
-`TIDY_APPLY` (0). `bootstrap.sh --check` reports the tidy state per host
-(script present, duperemove present, timers enabled).
+`TIDY_APPLY` (0). `TIDY_CACHE_AGE_DAYS` must be a non-negative integer and
+`TIDY_APPLY` 0 or 1 (validated before the units are written).
+`bootstrap.sh --check` reports the tidy state per host (script present,
+duperemove present, timers enabled).
 
 ## Rollout (swan first)
 
@@ -131,4 +143,11 @@ Knobs in `group.conf` (see `group.conf.example`): `TIDY_CACHE_AGE_DAYS` (14),
 5. Convert the nat WebUI checkout via `scripts/lib/git-checkout.sh`
    (`git_checkout_converge`), verify `hermes update --yes` still works, then
    roll out.
-6. Verify `systemctl list-timers` and the journal lines from a tidy run.
+6. **Re-converge the app units (plan item 4).** kez and elisha on swan still
+   run the pre-`0ae927e` unit template (`ConditionPathIsExecutable`, no
+   `StartLimit*`, `Restart=always` — the crash-loop class). No new mechanism
+   is needed: re-run `scripts/account/ensure-apps.sh` for those two tenants on
+   swan (or trigger the app's repair path, whose `app-slots` step runs the same
+   script) and confirm the units now carry `StartLimitIntervalSec=60`,
+   `StartLimitBurst=5` and `ConditionFileIsExecutable`.
+7. Verify `systemctl list-timers` and the journal lines from a tidy run.
