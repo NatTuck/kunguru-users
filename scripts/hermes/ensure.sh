@@ -176,9 +176,13 @@ done
 # dependency environment is missing. Re-run the installer whenever the launcher
 # is absent OR does not run, so a repair converges instead of failing a stale
 # path check forever.
+# source_changed: the hermes source tree (agent, WebUI, or XMPP plugin) moved;
+# the end of this script then triggers the host tidy + dedupe units.
+source_changed=0
 if [[ ! -x "${hermes_bin}" ]] || ! hermes_usable; then
   echo "[changed] installing/repairing hermes-agent for ${USERNAME} (first run takes a while)"
   run_as_user "cd '${home}' && curl -fsSL '${installer_url}' | bash" || true
+  source_changed=1
 fi
 if [[ ! -x "${hermes_bin}" ]]; then
   echo "error: hermes launcher missing at ${hermes_bin} after install" >&2
@@ -196,6 +200,7 @@ fi
 did_update=0
 if [[ "${HERMES_UPDATE:-0}" == "1" || "$action" == "update" ]]; then
   did_update=1
+  source_changed=1
   # Record the channel BEFORE updating: an unrecorded official checkout is
   # forward-only, so `hermes update --yes` would NOT move a newer checkout back
   # to the stable release. `--set-channel` is metadata-only and idempotent.
@@ -204,6 +209,11 @@ if [[ "${HERMES_UPDATE:-0}" == "1" || "$action" == "update" ]]; then
     || echo "warning: could not record stable channel; continuing" >&2
   echo "[changed] updating hermes-agent for ${USERNAME}"
   run_as_user 'hermes update --yes' || echo "warning: 'hermes update' failed; continuing" >&2
+  # hermes-agent is a partial clone that upstream deliberately keeps unshallowed
+  # (heal_shallow_history), so we do NOT converge it here; `hermes update` runs
+  # its own pack tidy, and we only sweep leftover temp packs / repack it.
+  agent_checkout="${home}/.hermes/hermes-agent"
+  [[ -d "${agent_checkout}/.git" ]] && git_checkout_hygiene "$agent_checkout" || true
 
   # Keep the WebUI checkout in lockstep with the agent. The agent relaunches the
   # WebUI through an isolated runpy shim that does NOT put the WebUI's own
@@ -215,7 +225,7 @@ if [[ "${HERMES_UPDATE:-0}" == "1" || "$action" == "update" ]]; then
   webui_dir="${home}/.local/apps/hermes-webui"
   if [[ -d "${webui_dir}/.git" ]]; then
     echo "[changed] updating hermes-webui for ${USERNAME}"
-    if run_as_user "git -C '${webui_dir}' remote set-url origin '${webui_repo}' >/dev/null 2>&1 || true; git -C '${webui_dir}' fetch --depth 1 origin '${webui_ref}' >/dev/null 2>&1 && git -C '${webui_dir}' reset --hard FETCH_HEAD >/dev/null 2>&1"; then
+    if git_checkout_converge "${webui_dir}" "${webui_repo}" "${webui_ref}"; then
       webui_py="$(hermes_python || true)"
       webui_uv="$(hermes_uv || true)"
       if [[ -n "$webui_py" && -n "$webui_uv" ]]; then
@@ -251,6 +261,10 @@ PY
     fi
   fi
 fi
+# The hermes source tree (and possibly the WebUI) just changed: clean the
+# tenant's caches/stale installs and dedupe /home now, not at the next timer.
+# Triggered at the end of the converge (see the bottom of this script) so the
+# update is fully applied before the tidy job inspects the tenant's tree.
 
 # --- model / provider config (LLM gateway) ---
 if [[ -n "${HERMES_LLM_BASE_URL:-}" ]]; then
@@ -349,15 +363,24 @@ fi
 # plugin. We update via git rather than `hermes plugins update`, whose security
 # scanner auto-disables this community plugin on a "dangerous" verdict.
 plugin_dir="${home}/.hermes/plugins/hermes-xmpp-plugin"
+xmpp_plugin_repo="${XMPP_PLUGIN_REPO:-https://github.com/fastfinge/hermes-xmpp-plugin.git}"
 if [[ ! -d "${plugin_dir}/.git" ]]; then
   echo "[changed] installing hermes-xmpp-plugin for ${USERNAME}"
   mkdir -p "${home}/.hermes/plugins"
   chown "${USERNAME}" "${home}/.hermes/plugins"
-  run_as_user "git clone --depth 1 https://github.com/fastfinge/hermes-xmpp-plugin.git '${plugin_dir}'"
+  if git_checkout_converge "${plugin_dir}" "${xmpp_plugin_repo}" main; then
+    [[ "${GIT_CHECKOUT_CHANGED:-0}" == "1" ]] && source_changed=1
+  else
+    echo "warning: could not install hermes-xmpp-plugin for ${USERNAME}; continuing" >&2
+  fi
 else
-  # Shallow clones can't fast-forward when upstream rewrites history, so fetch
-  # the branch tip and hard-reset.
-  run_as_user "git -C '${plugin_dir}' fetch --depth 1 origin main >/dev/null 2>&1 && git -C '${plugin_dir}' reset --hard FETCH_HEAD >/dev/null 2>&1 || true"
+  # Shallow clones can't fast-forward when upstream rewrites history, so
+  # converge to the branch tip (depth 1, hard reset) and sweep temp packs.
+  if git_checkout_converge "${plugin_dir}" "${xmpp_plugin_repo}" main; then
+    [[ "${GIT_CHECKOUT_CHANGED:-0}" == "1" ]] && source_changed=1
+  else
+    echo "warning: could not update hermes-xmpp-plugin for ${USERNAME}; continuing" >&2
+  fi
 fi
 # Plugin deps, including the optional OMEMO end-to-end encryption stack
 # (slixmpp-omemo/omemo); harmless if already present. Best-effort: a missing
@@ -1028,5 +1051,14 @@ printf 'HERMES_AGENT_VERSION=%s\n' "${agent_version:-unknown}"
 printf 'HERMES_CHANNEL=%s\n' "${agent_channel:-unknown}"
 printf 'HERMES_VENV_KIND=%s\n' "${venv_kind}"
 printf 'HERMES_MODEL_ACTUAL=%s\n' "${actual_model}"
+
+# The hermes source tree (agent, WebUI, or XMPP plugin) just changed: clean
+# caches and stale installs, then dedupe /home now, not at the next timer run.
+# Done last so the update is fully applied before the tidy job inspects the
+# tenant's tree. Best-effort: warns and continues when the bootstrap `tidy`
+# step is not set up.
+if [[ "$source_changed" == "1" ]]; then
+  git_checkout_trigger_tidy || true
+fi
 
 echo "[ok] ensure-hermes complete for ${USERNAME}"

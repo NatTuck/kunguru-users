@@ -133,20 +133,23 @@ if [[ -z "$venv_py" || ! -x "$venv_py" ]]; then
 fi
 
 # --- clone or update the WebUI checkout ---
+# Always a shallow (depth 1) checkout: git_checkout_converge (lib/git-checkout.sh,
+# prepended to this script by the provisioning transport) clones or fetches the
+# ref tip, re-shallows a drifted full-history clone, and sweeps stale temp packs.
+# Failures are fatal: a stale checkout that silently stays put is how a new
+# agent got paired with an old WebUI.
 repo_changed=0
-[[ -d "${repo_dir}/.git" ]] || repo_changed=1
 before_commit="$(run_as_user "git -C '${repo_dir}' rev-parse HEAD" 2>/dev/null || true)"
 before_req="$(sha256sum "${repo_dir}/requirements.txt" 2>/dev/null | cut -d' ' -f1 || true)"
 if [[ ! -d "${repo_dir}/.git" ]]; then
   echo "[changed] cloning hermes-webui for ${USERNAME} (${webui_ref})"
   install -d -o "$USERNAME" "${home}/.local/apps"
-  run_as_user "git clone --depth 1 --branch '${webui_ref}' '${webui_repo}' '${repo_dir}'"
-else
-  # Update in place. Point an existing checkout (possibly cloned from upstream
-  # before the fork existed) at the fork/ref, then hard-reset to its tip:
-  # shallow clones can't fast-forward when history is rewritten.
-  run_as_user "git -C '${repo_dir}' remote set-url origin '${webui_repo}' >/dev/null 2>&1 || true; git -C '${repo_dir}' fetch --depth 1 origin '${webui_ref}' >/dev/null 2>&1 && git -C '${repo_dir}' reset --hard FETCH_HEAD >/dev/null 2>&1 || true"
 fi
+if ! git_checkout_converge "${repo_dir}" "${webui_repo}" "${webui_ref}"; then
+  echo "error: could not converge the hermes-webui checkout at ${repo_dir}" >&2
+  exit 1
+fi
+[[ "${GIT_CHECKOUT_CHANGED:-0}" == "1" ]] && repo_changed=1
 after_commit="$(run_as_user "git -C '${repo_dir}' rev-parse HEAD" 2>/dev/null || true)"
 [[ "$before_commit" != "$after_commit" ]] && repo_changed=1
 after_req="$(sha256sum "${repo_dir}/requirements.txt" 2>/dev/null | cut -d' ' -f1 || true)"
@@ -226,6 +229,13 @@ if run_as_user 'systemctl --user is-active hermes-webui' >/dev/null 2>&1; then
   echo "[ok] hermes webui active for ${USERNAME} on ${webui_host}:${WEBUI_PORT}"
 else
   echo "warning: hermes webui for ${USERNAME} not active; check 'journalctl --user -u hermes-webui'" >&2
+fi
+
+# The source tree changed: clean the tenant's caches/stale installs and dedupe
+# /home now rather than waiting for the next timer run. Done last so the WebUI
+# is restarted before the tidy job inspects the tenant's tree. Best-effort.
+if (( repo_changed )); then
+  git_checkout_trigger_tidy || true
 fi
 
 echo "[ok] ensure-webui complete for ${USERNAME}"

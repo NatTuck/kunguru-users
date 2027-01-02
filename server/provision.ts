@@ -422,6 +422,14 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
         continue;
       }
       const script = await readFile(join(SCRIPTS_DIR, s.def.scriptRel), "utf8");
+      // The hermes and webui steps manage per-tenant git checkouts and source
+      // scripts/lib/git-checkout.sh, which the bootstrap's run_remote would
+      // prepend; the app's transport needs it passed explicitly (see
+      // RunRemoteOptions.prelude). Other scripts do not need it.
+      const prelude =
+        s.def.name === "hermes" || s.def.name === "webui"
+          ? await readFile(join(SCRIPTS_DIR, "lib/git-checkout.sh"), "utf8")
+          : undefined;
       const env: Record<string, string> = { USERNAME: user.username };
       if (opts.action) env.HERMES_ACTION = opts.action;
       if (
@@ -531,6 +539,7 @@ async function runJob(opts: RunJobOpts): Promise<ProvisionResult> {
         sshUser: SSH_USER,
         sshTarget: s.host.ssh_target,
         script,
+        prelude,
         env,
         // hermes install/config pulls a python stack + browser the first time;
         // the webui step clones the WebUI repo on first run. Provisioning is a

@@ -5,6 +5,13 @@ export interface RunRemoteOptions {
   sshTarget: string;
   script: string;
   env?: Record<string, string>;
+  /**
+   * Shell text prepended to the script (e.g. a shared library from
+   * scripts/lib/), mirroring what scripts/bootstrap/bootstrap.sh's run_remote
+   * does with lib/common.sh. The scripts that need it are run by the app, not
+   * the bootstrap, so the caller reads and passes the library here.
+   */
+  prelude?: string;
   timeoutMs?: number;
 }
 
@@ -74,6 +81,7 @@ export function runRemote(opts: RunRemoteOptions): Promise<RunRemoteResult> {
     sshTarget,
     script,
     env = {},
+    prelude,
     timeoutMs = 120_000,
   } = opts;
 
@@ -117,13 +125,29 @@ export function runRemote(opts: RunRemoteOptions): Promise<RunRemoteResult> {
       });
     });
 
-    // Feed env + script on stdin.
-    const input: string[] = [];
-    for (const [k, v] of Object.entries(env)) {
-      input.push(`export ${k}=${shq(v)}`);
-    }
-    input.push(script);
-    child.stdin.write(input.join("\n"));
+    // Feed env + (optional prelude library) + script on stdin.
+    const input = buildRemotePayload({ env, prelude, script });
+    child.stdin.write(input);
     child.stdin.end();
   });
+}
+
+/**
+ * The stdin payload for a remote script run: exported env assignments, then
+ * the optional prelude library (e.g. scripts/lib/git-checkout.sh), then the
+ * script itself — in that order, so the script can call the library's
+ * functions and read its env.
+ */
+export function buildRemotePayload(opts: {
+  env?: Record<string, string>;
+  prelude?: string;
+  script: string;
+}): string {
+  const input: string[] = [];
+  for (const [k, v] of Object.entries(opts.env ?? {})) {
+    input.push(`export ${k}=${shq(v)}`);
+  }
+  if (opts.prelude) input.push(opts.prelude);
+  input.push(opts.script);
+  return input.join("\n");
 }

@@ -458,8 +458,16 @@ reinstall + gateway restart), run the hermes step with `HERMES_UPDATE=1` (or
 
 ```sh
 # on the tenant's host, as the app user (or via the app's transport)
-sudo env USERNAME=alice HERMES_UPDATE=1 bash -s < scripts/hermes/ensure.sh
+# scripts/hermes/ensure.sh and scripts/webui/ensure.sh source
+# scripts/lib/git-checkout.sh, which the app's transport and the bootstrap's
+# run_remote prepend to the script payload. For a manual run, prepend it too:
+cat scripts/lib/git-checkout.sh scripts/hermes/ensure.sh \
+  | sudo env USERNAME=alice HERMES_UPDATE=1 bash -s
 ```
+
+A source update also triggers the host's tidy + dedupe units
+(`systemctl start --no-block kunguru-tidy.service duperemove-home.service`),
+when the bootstrap `tidy` step has installed them; see `notes/tidy.md`.
 
 Notes:
 - The new Hermes plugin security scanner flags the community XMPP plugin as a
