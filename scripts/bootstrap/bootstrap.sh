@@ -8,6 +8,7 @@
 #   * Fluxer on the gateway (fluxer)                [if the instance has a fluxer block]
 #   * the Olla LLM gateway on the gateway (olla)
 #   * nginx owning 80/443 + Snikket/Fluxer/Olla reverse proxies (nginx)
+#   * disk hygiene on user hosts: duperemove + tidy/dedupe timers (tidy)
 #
 # Which messaging platforms a deployment runs is decided by its instance
 # config (deploy/instances/<name>.json): a `snikket` / `fluxer` block present =
@@ -23,6 +24,7 @@
 #   ./scripts/bootstrap/bootstrap.sh --apply
 #   ./scripts/bootstrap/bootstrap.sh --apply --only wireguard
 #   ./scripts/bootstrap/bootstrap.sh --apply --only fluxer --instance kunguru.net
+#   ./scripts/bootstrap/bootstrap.sh --apply --only tidy   # disk hygiene on user hosts
 #
 # Every step is idempotent and safe to re-run.
 
@@ -159,7 +161,8 @@ echo "  docker:$(command -v docker >/dev/null && docker --version || echo none)"
 echo "  nginx: $(command -v nginx >/dev/null && nginx -v 2>&1 || echo none)"
   echo "  snikket:$(docker inspect snikket >/dev/null 2>&1 && echo containers-present || (test -d /etc/snikket && echo config-only || echo none))"
   echo "  fluxer: $(test -f /opt/fluxer/compose.yaml && echo config-present || echo none)  health=$(curl -fsS -m 3 http://127.0.0.1:'"${FLUXER_PORT:-8080}"'/_health 2>/dev/null || echo down)"
-  echo "  olla:  $(systemctl is-active olla 2>/dev/null || echo none)"'
+  echo "  olla:  $(systemctl is-active olla 2>/dev/null || echo none)"
+  echo "  tidy:  $(test -x /usr/local/sbin/kunguru-tidy.sh && echo script-ok || echo no-script)  duperemove=$(command -v duperemove >/dev/null && echo ok || echo missing)  tidy-timer=$(systemctl is-enabled kunguru-tidy.timer 2>/dev/null | head -1 || true)  dedupe-timer=$(systemctl is-enabled duperemove-home.timer 2>/dev/null | head -1 || true)"'
   ssh -o BatchMode=yes -o ConnectTimeout=10 "${user}@${rhost}" 'sudo -n bash -s' <<<"$stmt"
 }
 
@@ -306,6 +309,32 @@ apply_step_olla() {
     OLLA_CONFIG_TEMPLATE_B64="$tpl_b64"
 }
 
+# apply_step_tidy: disk hygiene on every user host: duperemove, the
+# kunguru-tidy cleanup script, and the tidy/dedupe systemd timers. Runs on
+# role=peer hosts; on a single-host inventory (all roles on one machine) the
+# hub holds the tenants too, so it runs there.
+# TIDY_APPLY=1 in group.conf runs the cleanup for real during the step (default
+# dry-run so the operator can inspect the plan first).
+apply_step_tidy() {
+  local targets=() h
+  for h in "${!HOST_ROLES[@]}"; do
+    [[ "${HOST_ROLES[$h]}" == "peer" ]] && targets+=("$h")
+  done
+  if ((${#HOST_ROLES[@]} == 1)); then
+    targets=("$HUB")
+  fi
+  ((${#targets[@]})) || { log "no user hosts (role=peer)"; return 0; }
+
+  for h in "${targets[@]}"; do
+    step "tidy (user host ${h})"
+    run_remote "$BOOTSTRAP_SSH_USER" "$(ssh_addr "$h")" ensure-tidy.sh \
+      TIDY_CACHE_AGE_DAYS="${TIDY_CACHE_AGE_DAYS:-14}" \
+      TIDY_SCHEDULE="${TIDY_SCHEDULE:-*-*-* 03:30:00}" \
+      DEDUPE_SCHEDULE="${DEDUPE_SCHEDULE:-Sun *-*-* 03:00:00}" \
+      TIDY_APPLY="${TIDY_APPLY:-0}"
+  done
+}
+
 apply_step_nginx() {
   step "nginx (${HUB} owns 80/443)"
   run_remote "$BOOTSTRAP_SSH_USER" "$(ssh_addr "$HUB")" ensure-nginx.sh \
@@ -363,6 +392,7 @@ do_apply() {
   if [[ -z "$ONLY" || "$ONLY" == "snikket" ]]; then apply_step_snikket; fi
   if [[ -z "$ONLY" || "$ONLY" == "fluxer" ]]; then apply_step_fluxer; fi
   if [[ -z "$ONLY" || "$ONLY" == "olla" ]]; then apply_step_olla; fi
+  if [[ -z "$ONLY" || "$ONLY" == "tidy" ]]; then apply_step_tidy; fi
   if [[ -z "$ONLY" || "$ONLY" == "nginx" ]]; then apply_step_nginx; fi
 
   # Snikket's cert-manager obtains certs on its OWN schedule (startup + hourly

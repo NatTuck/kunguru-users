@@ -64,6 +64,15 @@ OLLA_UPSTREAM_URL="https://raven.ferrus.net"
 # group.conf, never in this example.
 OLLA_UPSTREAM_TOKEN=""
 
+# --- Disk hygiene (the `tidy` step) ---
+# Installs duperemove + /usr/local/sbin/kunguru-tidy.sh and two systemd timers
+# (kunguru-tidy.timer, duperemove-home.timer). On a single-host inventory the
+# step runs on the hub (it holds the tenants too).
+TIDY_CACHE_AGE_DAYS="14"
+TIDY_SCHEDULE="*-*-* 03:30:00"
+DEDUPE_SCHEDULE="Sun *-*-* 03:00:00"
+TIDY_APPLY="0"
+
 # --- Host roles: exactly one hub ---
 declare -A HOST_ROLES=(
   ["solo"]="hub"

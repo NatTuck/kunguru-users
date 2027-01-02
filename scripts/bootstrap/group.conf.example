@@ -86,6 +86,19 @@ OLLA_UPSTREAM_URL="https://raven.ferrus.net"
 # group.conf, never in this example.
 OLLA_UPSTREAM_TOKEN=""
 
+# --- Disk hygiene on user hosts (the `tidy` step; role=peer hosts) ---
+# Installs duperemove + /usr/local/sbin/kunguru-tidy.sh and two systemd timers:
+# kunguru-tidy.timer (cleanup: stale PM envs, unpinned tools, caches, git tmp
+# packs) and duperemove-home.timer (reflink dedupe of /home). The app also
+# starts both services right after a hermes/webui source update.
+# Age cutoff for cache/browser/tool cleanup (days).
+TIDY_CACHE_AGE_DAYS="14"
+# OnCalendar schedules.
+TIDY_SCHEDULE="*-*-* 03:30:00"
+DEDUPE_SCHEDULE="Sun *-*-* 03:00:00"
+# 1 = run the cleanup for real during the bootstrap step; 0 = dry-run (default).
+TIDY_APPLY="0"
+
 # --- Host roles ---
 # role `hub`     : WireGuard hub + nginx + Snikket + Fluxer + Olla public machine.
 # role `lanpeer` : reachable from the hub over the existing peer LAN; no local wg.

@@ -1,0 +1,134 @@
+# Disk tidy + dedupe on user hosts
+
+Implementation notes for the plan in `notes/tidy-up-disk-usage-and-deup.md`
+(recon findings: `notes/tidy-recon.md`).
+
+## What runs
+
+| Piece | Where | Schedule |
+|---|---|---|
+| `/usr/local/sbin/kunguru-tidy.sh` | user hosts | `kunguru-tidy.timer`, daily 03:30 (`TIDY_SCHEDULE`) |
+| `/usr/local/sbin/kunguru-duperemove.sh` | user hosts | `duperemove-home.timer`, Sun 03:00 (`DEDUPE_SCHEDULE`) |
+| `scripts/bootstrap/ensure-tidy.sh` | bootstrap `tidy` step | installed by `bootstrap.sh --apply --only tidy` |
+
+The two timers are `Persistent=false` (a missed run does not replay at boot).
+`duperemove-home.service` has `Wants=kunguru-tidy.service` / `After=` it, so a
+dedupe run always cleans first and hashes the post-cleanup tree.
+
+## Update trigger
+
+The user-facing guarantee: when a tenant's hermes or webui source tree changes,
+the host is cleaned and deduped right away, not only on the weekly timer.
+`scripts/hermes/ensure.sh` (after `hermes update --yes` + the WebUI update) and
+`scripts/webui/ensure.sh` (when the checkout actually moved to a new commit)
+run, as root:
+
+```
+systemctl start --no-block kunguru-tidy.service duperemove-home.service
+```
+
+guarded on the units existing (a host that has not run the `tidy` bootstrap
+step yet just logs a warning and continues; the update itself never fails
+because of it).
+
+## kunguru-tidy.sh
+
+```
+kunguru-tidy.sh [--apply] [--dry-run] [--user NAME] [--age-days N]
+```
+
+Default is dry-run; `--apply` performs the deletions. Tenants are users with
+`~/.hermes` or `~/.local/apps`. Output is per-user journal lines plus a
+`kunguru-tidy done: X freed` summary and a `df -h /` line.
+
+Rules (all safe for live users):
+
+- **Busy tenant → skipped entirely.** Live update marker
+  (`~/.hermes/.hermes-update-in-progress` whose pid is alive), a held flock on
+  `~/.hermes/hermes-agent/.git/hermes-update.lock`,
+  `~/.hermes/.hermes-update-paused-gateways.lock`, or an
+  `installs/*/.install.lock` / `tools/.install.lock`; an interrupted-update
+  marker (`.git/hermes-update-pull`); a `hermes update` / `hermes pm` process
+  for that user (detected from `/proc/<pid>/cmdline`, not `pgrep -f`, because
+  the launcher passes its whole bootstrap code as one argv element and the
+  gateway's argv mentions "hermes update").
+  Note: `hermes-update.lock` and `.hermes-update-paused-gateways.lock` are
+  persistent kernel-lock files that always exist — only a *held* flock counts.
+- **Stale PM dependency generations** → `hermes pm gc` as the tenant with
+  `HERMES_HOME=~/.hermes`. Hermes' own GC has no dry-run flag, so in dry-run
+  mode the script does NOT call it; it reports the count and size of
+  non-selected `installs/<key>/environments/<gen>` dirs (compared against
+  `facts.json` `packages.venv.environment`) and logs "would run hermes pm gc".
+- **`~/.hermes/tools`** (not touched by `hermes pm gc`): directories whose name
+  is not a pinned `entry` in `~/.hermes/tools/facts.json` AND whose mtime is
+  older than `age-days` are removed. Pinned entries are never removed; a
+  missing/unparsable `facts.json` skips the rule with a warning.
+- **uv caches**: `uv cache prune --cache-dir <dir>` (unreferenced entries only)
+  for `~/.hermes/cache/uv` and `~/.cache/uv`.
+- **npm**: `npm cache clean --force` on `~/.npm/_cacache` only when no npm
+  process is running for that user; **pnpm**: `pnpm store prune`.
+- **mise / huggingface / electron / node-gyp**: only top-level entries older
+  than `age-days`.
+- **ms-playwright browsers**: keep the newest revision of each family
+  (`chromium-*`, `chromium_headless_shell-*`, `ffmpeg-*`); older revisions
+  only past `age-days`.
+- **Git temp packs**: `objects/pack/tmp_pack_*` older than 24h in the webui,
+  hermes-agent and xmpp-plugin checkouts (killed fetches).
+- Never touched: `state.db`, `~/.hermes/webui`, sessions, projects,
+  `~/.local/snacks`, Documents/work/Code.
+
+Retention knob: `TIDY_CACHE_AGE_DAYS` (default 14).
+
+## What changed from the original plan
+
+- **hermes-agent is NOT shallow-converted.** `hermes update` deliberately
+  unshallows a checkout (`hermes_cli/update_lock.py` /
+  `update_cmd.py` `heal_shallow_history`: "installer checkouts are shallow")
+  and already runs its own pack hygiene (`tidy_partial_clone_packs`,
+  `prune_stale_shallow_grafts`, `clear_git_debris`). Its `.git` is a
+  `blob:none` partial clone (242M–1.4G), not the 8.8G full clone the plan
+  assumed. The git helper therefore only converges the **WebUI** checkout (and
+  the XMPP plugin) and runs a hygiene pass (tmp_pack sweep + `gc --prune=now`
+  when no lock is held) on hermes-agent after an update. See
+  `scripts/lib/git-checkout.sh`.
+- **`hermes pm gc` has no flags / no dry-run** — handled as above.
+- **duperemove**: `ensure-tidy.sh` verifies reflink support first
+  (`findmnt -T /home -no SOURCE,FSTYPE` — `/home` is not a mountpoint, so plain
+  `findmnt /home` fails; then device → `xfs_info <dev> | grep reflink=1`,
+  `xfs_db -r -c version` REFLINK as fallback, ext4 `tune2fs -l` reflink/dedupe,
+  btrfs always) and **fails loudly** if the data filesystem cannot dedupe — do
+  not silently skip (a host without reflink means stop and replan). swan is XFS
+  with `reflink=1`.
+
+## Bootstrap step
+
+`scripts/bootstrap/bootstrap.sh --apply --only tidy` runs
+`ensure-tidy.sh` on every `role=peer` host (on a single-host inventory, on the
+hub, since it holds the tenants too). It:
+
+1. checks reflink support (fails loudly if unsupported);
+2. `apt_ensure duperemove`;
+3. writes `/usr/local/sbin/kunguru-tidy.sh`, `/usr/local/sbin/kunguru-duperemove.sh`
+   and the four systemd units/timers (`kunguru-tidy.service/.timer`,
+   `duperemove-home.service/.timer`), daemon-reload, enables + starts both
+   timers;
+4. runs the cleanup once — dry-run unless `TIDY_APPLY=1`.
+
+Knobs in `group.conf` (see `group.conf.example`): `TIDY_CACHE_AGE_DAYS` (14),
+`TIDY_SCHEDULE` (`*-*-* 03:30:00`), `DEDUPE_SCHEDULE` (`Sun *-*-* 03:00:00`),
+`TIDY_APPLY` (0). `bootstrap.sh --check` reports the tidy state per host
+(script present, duperemove present, timers enabled).
+
+## Rollout (swan first)
+
+1. `./scripts/bootstrap/bootstrap.sh --check` — review.
+2. `./scripts/bootstrap/bootstrap.sh --apply --only tidy` (default dry-run) —
+   inspect the per-tenant plan.
+3. Set `TIDY_APPLY=1` in `group.conf` (or pass it) and re-run — confirm the
+   `df` gain and that gateways/webui are still healthy.
+4. `systemctl start duperemove-home.service` once manually; confirm `df` drops
+   further.
+5. Convert the nat WebUI checkout via `scripts/lib/git-checkout.sh`
+   (`git_checkout_converge`), verify `hermes update --yes` still works, then
+   roll out.
+6. Verify `systemctl list-timers` and the journal lines from a tidy run.
